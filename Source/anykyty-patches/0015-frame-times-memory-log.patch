@@ -1,0 +1,150 @@
+diff --git a/core/kyty/common/hostStats.cpp b/core/kyty/common/hostStats.cpp
+index 3ddd999..7f2cce4 100644
+--- a/core/kyty/common/hostStats.cpp
++++ b/core/kyty/common/hostStats.cpp
+@@ -638,4 +638,21 @@ HostStats HostStatsSampler::Sample() {
+ 	return stats;
+ }
+ 
++bool ProcessMemoryUsage(uint64_t& private_bytes, uint64_t& working_set) {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	PROCESS_MEMORY_COUNTERS_EX memory {};
++	if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
++	                            sizeof(memory)) == 0) {
++		return false;
++	}
++	private_bytes = memory.PrivateUsage;
++	working_set   = memory.WorkingSetSize;
++	return true;
++#else
++	private_bytes = 0;
++	working_set   = 0;
++	return false;
++#endif
++}
++
+ }
+diff --git a/core/kyty/common/hostStats.h b/core/kyty/common/hostStats.h
+index 8c99b64..8cc0a69 100644
+--- a/core/kyty/common/hostStats.h
++++ b/core/kyty/common/hostStats.h
+@@ -65,6 +65,9 @@ struct SystemMemory {
+ 
+ [[nodiscard]] std::optional<SystemMemory> ReadSystemMemory();
+ 
++// The private (committed) bytes and the working set of this process; false when the host cannot tell.
++bool ProcessMemoryUsage(uint64_t& private_bytes, uint64_t& working_set);
++
+ class HostStatsSampler final {
+ public:
+ 	HostStatsSampler();
+diff --git a/core/kyty/graphics/presentation/window/swapchain.cpp b/core/kyty/graphics/presentation/window/swapchain.cpp
+index d09e1f3..0ddb3fb 100644
+--- a/core/kyty/graphics/presentation/window/swapchain.cpp
++++ b/core/kyty/graphics/presentation/window/swapchain.cpp
+@@ -2,6 +2,7 @@
+ #include "common/common.h"
+ #include "common/debugCounters.h"
+ #include "common/emulatorConfig.h"
++#include "common/hostStats.h"
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
+ #include "common/threads.h"
+@@ -31,6 +32,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
+ #include <fmt/format.h>
+ #include <limits>
+ #include <memory>
+@@ -1738,7 +1741,70 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+ 	return tick;
+ }
+ 
+-[[gnu::noinline]] static void NotePresentGap() {
++// KYTY_FRAME_TIMES=<file>: one line per presented frame with the microseconds since the frame before, to measure
++// frame pacing (stutters, uneven frames) frame by frame.
++static std::ofstream* FrameTimesFile() {
++	static std::ofstream* file = []() -> std::ofstream* {
++		const char* path = std::getenv("KYTY_FRAME_TIMES");
++		if (path == nullptr || *path == '\0') {
++			return nullptr;
++		}
++		auto* out = new std::ofstream(std::filesystem::path(reinterpret_cast<const char8_t*>(path)),
++		                              std::ios::binary | std::ios::trunc);
++		if (!out->is_open()) {
++			delete out;
++			return nullptr;
++		}
++		return out;
++	}();
++	return file;
++}
++
++static void NoteFrameTime() {
++	auto* times = FrameTimesFile();
++	if (times == nullptr) {
++		return;
++	}
++	using FrameClock = std::chrono::steady_clock;
++	static FrameClock::time_point previous;
++	static FrameClock::time_point flushed;
++	const auto                    now = FrameClock::now();
++	if (previous != FrameClock::time_point {}) {
++		*times << std::chrono::duration_cast<std::chrono::microseconds>(now - previous).count() << '\n';
++	}
++	previous = now;
++	if (now - flushed >= std::chrono::seconds(2)) {
++		times->flush();
++		flushed = now;
++	}
++}
++
++// Where memory goes: the process (private bytes, working set) and Vulkan (video memory against its budget, and what
++// lives in host-visible memory: staging and textures that did not fit in video memory).
++static void LogMemoryUse(const GraphicContext& graphics) {
++	uint64_t private_bytes = 0;
++	uint64_t working_set   = 0;
++	static_cast<void>(Common::ProcessMemoryUsage(private_bytes, working_set));
++	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
++	const auto                                                  count = graphics.GetHeapUsage(heaps);
++	uint64_t local = 0, local_budget = 0, host = 0;
++	for (uint32_t heap = 0; heap < count; heap++) {
++		if (heaps[heap].device_local) {
++			local += heaps[heap].usage;
++			local_budget += heaps[heap].budget;
++		} else {
++			host += heaps[heap].usage;
++		}
++	}
++	constexpr uint64_t MiB = 1024u * 1024u;
++	Log::WriteToConsoleAndLog(fmt::format("[kyty-memory] private {} MiB working set {} MiB video {} of {} MiB "
++	                                      "host-visible {} MiB\n",
++	                                      private_bytes / MiB, working_set / MiB, local / MiB,
++	                                      local_budget / MiB, host / MiB));
++}
++
++[[gnu::noinline]] static void NotePresentGap(const GraphicContext& graphics) {
++	NoteFrameTime();
+ 	static const bool logged_stalls = std::getenv("KYTY_PIPELINE_STALL_LOG_MS") != nullptr;
+ 	if (!logged_stalls) {
+ 		return;
+@@ -1772,6 +1838,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+ 		Log::WriteToConsoleAndLog(fmt::format("[kyty-frames] presents {} over 50 ms {} (lost {:.3f} s) over 250 ms {} "
+ 		                                      "over 1 s {} worst {:.0f} ms\n",
+ 		                                      frames, over_50, lost / 1000.0, over_250, over_1000, worst));
++		LogMemoryUse(graphics);
+ 	}
+ }
+ 
+@@ -1812,7 +1879,7 @@ Swapchain::Status Swapchain::Present(bool repeat) {
+ 		default: EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
+ 	}
+ 	if (!repeat) {
+-		NotePresentGap();
++		NotePresentGap(m_window.graphic_ctx);
+ 	}
+ 	if (!m_retired.empty() && !m_first_present) m_first_present = m_image_index;
+ 	m_frame_index = (m_frame_index + 1u) % static_cast<uint32_t>(m_images.size());

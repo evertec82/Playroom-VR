@@ -1,0 +1,362 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Astro's Playroom (PlayroomNative)",
+  "repo": "KakaoXI/PlayroomNative",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your decrypted PS5 dump folder of Astro's Playroom (PPSA01325, version 01.905.000), with eboot.bin and sce_sys inside; the game data can be loose or packed in a .zar archive in the same folder.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "eboot.bin", "ids": ["PPSA01325"] }
+    },
+    { "id": "dlss", "label": "NVIDIA DLSS", "role": "runtime", "shared": "nvidia.dlss", "optional": true, "destination": "runtime/dlss/nvngx_dlss.dll" }
+  ],
+  "prepare": {
+    "program": ["PlayroomNative.exe"],
+    "args": ["--prepare", "--game", "{input:game}"],
+    "label": "Converting Astro's Playroom for Windows from your dump",
+    "done": ["{install}/Output/anykyty/AstroPlayroom.exe"]
+  },
+  "start": {
+    "program": ["PlayroomNative.exe"],
+    "args": ["--play"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "json",
+      "file": [{ "path": "{install}/PlayroomNative.settings.json" }],
+      "game_path": "dumpDir"
+    }
+  ],
+  "settings": [
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "help": "The output size reported to the game. 2560 x 1440 or more makes it render at 4K; 1920 x 1080 is lighter for the graphics card.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Follow the display", "set": { "resolution": "auto" } },
+        { "label": "1920 x 1080", "set": { "resolution": "1920x1080" } },
+        { "label": "2560 x 1440", "set": { "resolution": "2560x1440" } },
+        { "label": "3840 x 2160 (4K)", "set": { "resolution": "3840x2160" } }
+      ],
+      "defaults": { "resolution": "auto" }
+    },
+    {
+      "id": "window",
+      "label": "Window mode",
+      "help": "F11 switches fullscreen while the game runs.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Windowed", "set": { "window": "windowed" } },
+        { "label": "Fullscreen", "set": { "window": "fullscreen" } },
+        { "label": "Borderless window", "set": { "window": "borderless" } }
+      ],
+      "defaults": { "window": "windowed" }
+    },
+    {
+      "id": "fps",
+      "label": "Frame rate limit",
+      "help": "The game speed follows real time at any limit. 30 FPS is the steadiest.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "No limit (about 60)", "set": { "fpsLimit": "0" } },
+        { "label": "60 FPS", "set": { "fpsLimit": "60" } },
+        { "label": "30 FPS (steadiest)", "set": { "fpsLimit": "30" } }
+      ],
+      "defaults": { "fpsLimit": "0" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "help": "On removes tearing and adds a little input delay.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Off (low latency)", "set": { "presentMode": "Mailbox" } },
+        { "label": "On", "set": { "presentMode": "Fifo" } }
+      ],
+      "defaults": { "presentMode": "Mailbox" }
+    },
+    {
+      "id": "upscaleType",
+      "label": "Upscale type",
+      "help": "The game's own antialiasing, or NVIDIA DLSS Super Resolution (NVIDIA RTX cards; RecompLauncher downloads NVIDIA's DLSS file in Extras). Every other card runs the game normally with its own antialiasing; AMD FSR 2 and 3 are coming soon.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Game Original (TAA)", "set": { "upscaleType": "original" } },
+        { "label": "DLSS", "set": { "upscaleType": "dlss" } }
+      ],
+      "defaults": { "upscaleType": "original" }
+    },
+    {
+      "id": "dlssMode",
+      "label": "DLSS mode",
+      "help": "Changes the scene render resolution with DLSS selected.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Quality", "set": { "dlssMode": "quality" } },
+        { "label": "Balanced", "set": { "dlssMode": "balanced" } },
+        { "label": "Performance", "set": { "dlssMode": "performance" } },
+        { "label": "Ultra Performance", "set": { "dlssMode": "ultra-performance" } }
+      ],
+      "defaults": { "dlssMode": "quality" }
+    },
+    {
+      "id": "upscale",
+      "label": "Output filter",
+      "help": "Presentation filter for when the window is larger than the game's image.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Off", "set": { "upscale": "off" } },
+        { "label": "AMD FSR 1 + sharpening", "set": { "upscale": "fsr" } },
+        { "label": "CMAA2 anti-aliasing", "set": { "upscale": "cmaa2" } },
+        { "label": "Sharpening only", "set": { "upscale": "rcas" } }
+      ],
+      "defaults": { "upscale": "off" }
+    },
+    {
+      "id": "hdr",
+      "label": "HDR",
+      "help": "HDR10 output when the display offers it.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Off", "set": { "hdr": "0" } },
+        { "label": "On", "set": { "hdr": "1" } }
+      ],
+      "defaults": { "hdr": "0" }
+    },
+    {
+      "id": "memorymode",
+      "label": "Memory",
+      "help": "Performance loads the game's memory up front. Saving loads it when first used (up to ~6 GB less RAM). Automatic saves on PCs with 16 GB or less.",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Automatic", "set": { "memoryMode": "auto" } },
+        { "label": "Performance", "set": { "memoryMode": "performance" } },
+        { "label": "Saving (16 GB PCs)", "set": { "memoryMode": "saving" } }
+      ],
+      "defaults": { "memoryMode": "performance" }
+    },
+    {
+      "id": "mouse",
+      "label": "Mouse camera speed",
+      "help": "Press the middle mouse button (or F7) in game to capture the mouse as the camera.",
+      "group": "Controls",
+      "slider": { "key": "mouseSensitivity", "min": 0.5, "max": 10, "step": 0.5, "format": "%.1f" },
+      "defaults": { "mouseSensitivity": "4" }
+    },
+    {
+      "id": "touchpad",
+      "label": "Touchpad swipe with the mouse",
+      "help": "With the cursor free, holding the left mouse button and dragging swipes the touchpad.",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "mouseTouchpad": "1" } },
+        { "label": "Off", "set": { "mouseTouchpad": "0" } }
+      ],
+      "defaults": { "mouseTouchpad": "1" }
+    },
+    {
+      "id": "stickgyro",
+      "label": "Motion and touchpad with any controller",
+      "help": "Controllers without motion sensors or a touchpad (Xbox and others): hold Back (View) and move the right stick to tilt, or press Back + R3 once to tilt with the right stick alone; hold Back and flick the left stick to swipe the touchpad. Back alone is the touchpad button. DualSense, DualShock 4 and Switch Pro use their own sensor and touchpad.",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "stickGyro": "1" } },
+        { "label": "Off", "set": { "stickGyro": "0" } }
+      ],
+      "defaults": { "stickGyro": "1" }
+    },
+    {
+      "id": "tiltdegrees",
+      "label": "Tilt angle",
+      "help": "How far Back + right stick (or the mouse) tilts a controller without a motion sensor at full deflection, in degrees. Lower is finer.",
+      "group": "Controls",
+      "slider": { "key": "tiltDegrees", "min": 10, "max": 90, "step": 5, "format": "%.0f" },
+      "defaults": { "tiltDegrees": "45" }
+    },
+    {
+      "id": "mousegyro",
+      "label": "Motion with the mouse",
+      "help": "While the mouse is the camera (middle button or F7), moving it also tilts the controller, for the motion sections.",
+      "group": "Controls",
+      "choices": [
+        { "label": "Off", "set": { "mouseGyro": "0" } },
+        { "label": "On", "set": { "mouseGyro": "1" } }
+      ],
+      "defaults": { "mouseGyro": "0" }
+    },
+    {
+      "id": "mousegyroscale",
+      "label": "Mouse tilt strength",
+      "help": "How far the mouse tilts the controller when motion with the mouse is on: 1 is the full scale, lower is gentler.",
+      "group": "Controls",
+      "slider": { "key": "mouseGyroScale", "min": 0.1, "max": 3, "step": 0.1, "format": "%.1f" },
+      "defaults": { "mouseGyroScale": "0.5" }
+    },
+    {
+      "id": "touchkey",
+      "label": "Touchpad key",
+      "help": "With the mouse captured (middle button or F7), hold this key and move the mouse to swipe the touchpad.",
+      "group": "Controls",
+      "choices": [
+        { "label": "Left Alt", "set": { "touchKey": "Left Alt" } },
+        { "label": "Left Ctrl", "set": { "touchKey": "Left Ctrl" } },
+        { "label": "Caps Lock", "set": { "touchKey": "CapsLock" } },
+        { "label": "Mouse side button (back)", "set": { "touchKey": "Mouse X1" } },
+        { "label": "Mouse side button (forward)", "set": { "touchKey": "Mouse X2" } },
+        { "label": "Off", "set": { "touchKey": "off" } }
+      ],
+      "defaults": { "touchKey": "Left Alt" }
+    },
+    {
+      "id": "vibration",
+      "label": "Vibration strength",
+      "help": "Controller vibration and haptics in percent (100 = as the game asks).",
+      "group": "Controls",
+      "slider": { "key": "rumble", "min": 0, "max": 100, "step": 10, "format": "%.0f" },
+      "defaults": { "rumble": "100" }
+    },
+    {
+      "id": "padhaptics",
+      "label": "Xbox pad haptics",
+      "help": "Xbox and other pads only: how strongly the DualSense's fine haptics, which the game plays almost all the time, reach the motors, in percent (off by default; when on, faint ones are left out). The game's own rumble is not affected.",
+      "group": "Controls",
+      "slider": { "key": "padHaptics", "min": 0, "max": 100, "step": 5, "format": "%.0f" },
+      "defaults": { "padHaptics": "0" }
+    },
+    {
+      "id": "triggerstrength",
+      "label": "Adaptive trigger strength",
+      "help": "DualSense trigger resistance and trigger vibration in percent, like the PS5's Trigger Effect Intensity: 66 (Medium) is the PS5's default, 100 is Strong, 33 Weak, 0 turns the effects off. Also scales Xbox trigger rumble.",
+      "group": "Controls",
+      "slider": { "key": "triggerStrength", "min": 0, "max": 100, "step": 1, "format": "%.0f" },
+      "defaults": { "triggerStrength": "66" }
+    },
+    {
+      "id": "padautoassign",
+      "label": "Player 1 controller",
+      "help": "With several controllers, the one last connected or used plays. Fixed keeps the order they connected in.",
+      "group": "Controls",
+      "choices": [
+        { "label": "Last used", "set": { "padAutoAssign": "1" } },
+        { "label": "Fixed", "set": { "padAutoAssign": "0" } }
+      ],
+      "defaults": { "padAutoAssign": "1" }
+    },
+    {
+      "id": "language",
+      "label": "Game language",
+      "help": "Follow Windows or pick a console language.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Follow Windows", "set": { "language": "auto" } },
+        { "label": "English (US)", "set": { "language": "1" } },
+        { "label": "English (UK)", "set": { "language": "18" } },
+        { "label": "Italian", "set": { "language": "5" } },
+        { "label": "French", "set": { "language": "2" } },
+        { "label": "German", "set": { "language": "4" } },
+        { "label": "Spanish", "set": { "language": "3" } },
+        { "label": "Portuguese (Brazil)", "set": { "language": "17" } },
+        { "label": "Russian", "set": { "language": "8" } },
+        { "label": "Polish", "set": { "language": "16" } },
+        { "label": "Japanese", "set": { "language": "0" } },
+        { "label": "Korean", "set": { "language": "9" } },
+        { "label": "Chinese (Simplified)", "set": { "language": "11" } },
+        { "label": "Chinese (Traditional)", "set": { "language": "10" } }
+      ],
+      "defaults": { "language": "auto" }
+    },
+    {
+      "id": "overlay",
+      "label": "Performance overlay",
+      "help": "F10 cycles it in game.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Off", "set": { "overlay": "0" } },
+        { "label": "FPS page", "set": { "overlay": "1" } },
+        { "label": "Detailed page", "set": { "overlay": "2" } }
+      ],
+      "defaults": { "overlay": "0" }
+    },
+    {
+      "id": "pipelines",
+      "label": "Shader compiling",
+      "help": "What the game does while a new graphics pipeline compiles. Compiled pipelines are kept when you quit the game from its menu.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Default", "set": { "pipelines": "default" } },
+        { "label": "Fewer stutters on a first run", "set": { "pipelines": "2" } },
+        { "label": "Always wait (no missing objects)", "set": { "pipelines": "0" } }
+      ],
+      "defaults": { "pipelines": "default" }
+    },
+    {
+      "id": "compilenotice",
+      "label": "\"Compiling shaders\" notice",
+      "help": "The small box in a corner while new shaders compile. Hiding it does not remove the short stutter it explains; the progress screen at startup always shows.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Show", "set": { "compileNotice": "1" } },
+        { "label": "Hide", "set": { "compileNotice": "0" } }
+      ],
+      "defaults": { "compileNotice": "1" }
+    },
+    {
+      "id": "trophynotice",
+      "label": "\"Trophy unlocked\" notice",
+      "help": "Shows the trophy you just won in the top right corner of the game for six seconds. The launcher's Trophies page lists them all.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "Show", "set": { "trophyNotice": "1" } },
+        { "label": "Hide", "set": { "trophyNotice": "0" } }
+      ],
+      "defaults": { "trophyNotice": "1" }
+    },
+    {
+      "id": "nativert",
+      "label": "Hardware ray tracing",
+      "help": "Off computes the game's ray tracing in shaders on any card. Try it off if reflections look wrong or the game is unstable.",
+      "group": "Advanced",
+      "choices": [
+        { "label": "On (when the card has it)", "set": { "nativeRt": "1" } },
+        { "label": "Off", "set": { "nativeRt": "0" } }
+      ],
+      "defaults": { "nativeRt": "1" }
+    }
+  ],
+  "groups": [{ "id": "Advanced", "advanced": true }],
+  "saves": [
+    "{install}/Output/anykyty/_sd_mem",
+    "{install}/Output/anykyty/_trophy",
+    "{install}/PlayroomNative.settings.json"
+  ],
+  "folders": {
+    "saves": [{ "path": "{install}/Output/anykyty/_sd_mem" }, { "path": "{install}/Output/anykyty/_trophy" }],
+    "logs": [{ "path": "{install}/Logs" }],
+    "game": [{ "path": "{install}/Output/anykyty" }]
+  },
+  "looks": {
+    "allowed": false,
+    "reason": "The game runs in a second program (Output\\anykyty\\AstroPlayroom.exe) started by PlayroomNative.exe, so ReShade looks don't reach it."
+  },
+  "actions": [
+    { "id": "logs", "label": "Logs", "help": "Game and conversion logs to attach to a bug report.", "open": "logs" },
+    { "id": "saves", "label": "Saves", "help": "Your Astro's Playroom save data.", "open": "saves" },
+    { "id": "cache", "label": "Shader cache", "help": "Compiled graphics pipelines. Clear only if visuals look wrong after an update.", "clear": "game/_PipelineCache" }
+  ],
+  "exit_codes": {
+    "0": "ok",
+    "-1073741819": "Memory access violation (0xC0000005). Make sure you are on the latest release and your dump is complete, then send Logs\\anykyty_run.log.",
+    "3221225477": "Memory access violation (0xC0000005). Make sure you are on the latest release and your dump is complete, then send Logs\\anykyty_run.log.",
+    "-1073740940": "Heap corruption (0xC0000374). Make sure you are on the latest release, then send Logs\\anykyty_run.log.",
+    "3221226356": "Heap corruption (0xC0000374). Make sure you are on the latest release, then send Logs\\anykyty_run.log.",
+    "-1073741515": "A required DLL is missing (0xC0000135). Set the game up again from RecompLauncher.",
+    "3221225781": "A required DLL is missing (0xC0000135). Set the game up again from RecompLauncher."
+  },
+  "system": {
+    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } }
+  }
+}

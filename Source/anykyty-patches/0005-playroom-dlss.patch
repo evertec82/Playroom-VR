@@ -1,0 +1,2095 @@
+diff --git a/core/kyty/CMakeLists.txt b/core/kyty/CMakeLists.txt
+index 6e3f6dcaa3..50ef35a1bf 100644
+--- a/core/kyty/CMakeLists.txt
++++ b/core/kyty/CMakeLists.txt
+@@ -257,6 +257,7 @@ kyty_embed_shader(gpu_blit_shaders gpu_blit_depth_to_color gpu_blit_depth_to_col
+ kyty_embed_shader(gpu_blit_shaders gpu_video_out_overlay gpu_video_out_overlay.frag)
+ kyty_embed_shader(gpu_blit_shaders gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
+ kyty_embed_shader(gpu_blit_shaders gpu_pssr_linear gpu_pssr_linear.comp)
++kyty_embed_shader(gpu_blit_shaders gpu_playroom_mix gpu_playroom_mix.comp)
+ kyty_embed_shader(gpu_blit_shaders gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
+ kyty_embed_shader(gpu_blit_shaders gpu_fsr_easu gpu_fsr_easu.frag -I${ANYPS5_SOURCE_DIR}/3rdparty/FidelityFX-FSR/ffx-fsr)
+ kyty_embed_shader(gpu_blit_shaders gpu_fsr_rcas gpu_fsr_rcas.frag -I${ANYPS5_SOURCE_DIR}/3rdparty/FidelityFX-FSR/ffx-fsr)
+diff --git a/core/kyty/common/emulatorConfig.cpp b/core/kyty/common/emulatorConfig.cpp
+index 8aab5b7ccd..abe59fe5ca 100644
+--- a/core/kyty/common/emulatorConfig.cpp
++++ b/core/kyty/common/emulatorConfig.cpp
+@@ -65,6 +65,14 @@ PssrUpscaler GetPssrUpscaler() {
+ 	return g_config->pssr_upscaler;
+ }
+ 
++bool PlayroomDlssRequested() {
++	return GetPlayroomDlssMode() != PlayroomDlssMode::Off;
++}
++
++PlayroomDlssMode GetPlayroomDlssMode() {
++	return g_config->playroom_dlss_mode;
++}
++
+ const std::filesystem::path& GetDlssFolder() {
+ 	return g_config->dlss_folder;
+ }
+diff --git a/core/kyty/common/emulatorConfig.h b/core/kyty/common/emulatorConfig.h
+index f10ad4852e..c157344eb4 100644
+--- a/core/kyty/common/emulatorConfig.h
++++ b/core/kyty/common/emulatorConfig.h
+@@ -27,6 +27,7 @@ enum class LogDirection { Silent, Console, File };
+ enum class PresentMode { Fifo, Mailbox, Immediate };
+ 
+ enum class PssrUpscaler { Linear, DLSS, FSR };
++enum class PlayroomDlssMode { Off, Quality, Balanced, Performance, UltraPerformance };
+ 
+ enum GpuPipelineStage : uint32_t {
+ 	GPU_PIPELINE_RECORDING = 1u << 0u,
+@@ -45,6 +46,7 @@ struct ConfigOptions {
+ 	bool                   stretch_enabled             = false;
+ 	bool                   pro_enabled                 = false;
+ 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
++	PlayroomDlssMode       playroom_dlss_mode          = PlayroomDlssMode::Off;
+ 	std::filesystem::path  dlss_folder;
+ 	uint32_t               dlss_preset                 = 0;
+ 	std::filesystem::path  fsr_folder;
+@@ -94,6 +96,8 @@ bool     HdrEnabled();
+ bool     StretchEnabled();
+ bool     Ps5ProEnabled();
+ PssrUpscaler GetPssrUpscaler();
++bool     PlayroomDlssRequested();
++PlayroomDlssMode GetPlayroomDlssMode();
+ const std::filesystem::path& GetDlssFolder();
+ uint32_t GetDlssPreset();
+ const std::filesystem::path& GetFsrFolder();
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 473fca2d6a..3c741477b6 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -3337,7 +3337,9 @@ bool RenderExecutor::ProveTableSlotsLive(const TableBindingState& state) {
+ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+                                     vk::PipelineBindPoint              pipeline_bind_point,
+                                     const PipelineCache::Pipeline&     pipeline,
+-                                    std::span<PreparedBindings* const> prepared_bindings) {
++                                    std::span<PreparedBindings* const> prepared_bindings,
++                                    const PreparedBindings* override_stage,
++                                    std::array<vk::ImageView, 2> image_overrides) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	auto                           vk_buffer              = buffer.Handle();
+ 	size_t                         image_descriptor_count = 0;
+@@ -3594,6 +3596,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 			for (uint32_t mip = 0; mip < resource.mip_count; ++mip) {
+ 				m_descriptor_images[start + mip] = MakeImageInfo(texture, mip);
+ 			}
++			if (prepared == override_stage && i < image_overrides.size() && image_overrides[i] != nullptr) {
++				m_descriptor_images[start] =
++				    vk::DescriptorImageInfo {nullptr, image_overrides[i], vk::ImageLayout::eShaderReadOnlyOptimal};
++			}
+ 		}
+ 		size_t table_element = 0;
+ 		m_table_image_infos.clear();
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 8ca7055483..a461b13785 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -7,6 +7,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
++#include "graphics/host_gpu/renderer/pipeline/playroomMapSpirv.h"
+ #endif
+ 
+ #include "common/assert.h"
+@@ -1928,6 +1929,13 @@ PipelineCache::~PipelineCache() {
+ 	}
+ #endif
+ 	Save();
++#if defined(ANYPS5_KYTY)
++	for (const auto& pipelines: m_playroom_map_pipelines) {
++		for (const auto pipeline: pipelines | std::views::values) {
++			m_graphics.device.destroyPipeline(pipeline, nullptr);
++		}
++	}
++#endif
+ 	auto destroy = [this](const auto& pipelines) {
+ 		for (const auto& pipeline: pipelines | std::views::values) {
+ 			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+@@ -3838,39 +3846,31 @@ bool PipelineCache::LiveTargets(const DrawTargets& targets) const {
+ }
+ #endif
+ 
+-PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
+-                                                            const DrawRenderState& state,
+-                                                            const DrawTargets&     targets,
+-                                                            bool                   allow_async,
+-                                                            bool                   native_bindings) {
+-	const auto* colors        = targets.colors;
+-	const auto& depth         = targets.depth;
+-	const auto  vertex_info   = state.VertexStages();
+-	const auto& ps_input_info = state.ps_input_info;
+-	const auto& vs_input_info = vertex_info.front();
+-	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
+-#if defined(ANYPS5_KYTY)
+-	if (m_libraries != nullptr &&
+-	    (m_libraries->OptimizedReady() != m_optimized_seen ||
+-	     (!m_optimized_deferred.empty() &&
+-	      m_graphics_pipelines.size() + m_native_graphics_pipelines.size() != m_optimized_scanned))) {
+-		ApplyOptimizedPipelines();
+-	}
+-#endif
+-
+-	const bool ps_active    = state.ps_active;
+-	const bool tessellation = vertex_info.size() == 3;
++static std::array<const ShaderModule*, 4> DrawGraphicsStages(const DrawRenderState& state) {
++	const auto vertex_info = state.VertexStages();
+ 	std::array<const ShaderModule*, 4> stages {};
+ 	for (uint32_t i = 0; i < vertex_info.size(); i++) {
+ 		stages[i] = vertex_info[i].stage.module;
+ 	}
+-	if (ps_active) {
+-		stages[3] = ps_input_info.stage.module;
++	if (state.ps_active) {
++		stages[3] = state.ps_input_info.stage.module;
+ 		if (state.ps_plain && stages[3] != nullptr && stages[3]->plain != nullptr) {
+ 			stages[3] = stages[3]->plain.get();
+ 		}
+ 	}
+-	if (!SampledDescriptorBudgetFits(stages)) return nullptr;
++	return stages;
++}
++
++static GraphicsPipelineKey DrawGraphicsKey(const GraphicContext& graphics, const CommandBuffer& command,
++                                           const DrawRenderState& state, const DrawTargets& targets,
++                                           const std::array<const ShaderModule*, 4>& stages) {
++	const auto* colors        = targets.colors;
++	const auto& depth         = targets.depth;
++	const auto  vertex_info   = state.VertexStages();
++	const auto& ps_input_info = state.ps_input_info;
++	const auto& vs_input_info = vertex_info.front();
++	const bool ps_active    = state.ps_active;
++	const bool tessellation = vertex_info.size() == 3;
+ 	const bool mesh        = stages[0]->info.stage == ShaderType::Mesh;
+ 	const auto color_count = targets.color_count;
+ 
+@@ -3983,7 +3983,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
+ 	if (color_count == 0 && !with_depth) {
+ 		attachment_samples = render_sample_count(ctx.GetAaConfig().msaa_num_samples);
+ 		EXIT_IF(!static_cast<bool>(
+-		    m_graphics.GetPhysicalDeviceProperties().limits.framebufferNoAttachmentsSampleCounts &
++		    graphics.GetPhysicalDeviceProperties().limits.framebufferNoAttachmentsSampleCounts &
+ 		    vulkan_sample_count(attachment_samples)));
+ 	}
+ 	EXIT_IF(attachment_samples == 0 ||
+@@ -4034,6 +4034,68 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
+ 		}
+ 	}
+ 
++	return key;
++}
++
++#if defined(ANYPS5_KYTY)
++vk::Pipeline PipelineCache::GetPlayroomMapPipeline(const CommandBuffer& command, const DrawRenderState& state,
++                                                 const DrawTargets& targets, const Pipeline& original,
++	                                                 std::array<float, 2> coordinate_scale) {
++	constexpr std::array scales {
++	    std::array {2.0f / 3.0f, 2.0f / 3.0f},
++	    std::array {2224.0f / 3840.0f, 1252.0f / 2160.0f},
++	    std::array {0.5f, 0.5f},
++	    std::array {1.0f / 3.0f, 1.0f / 3.0f}};
++	const auto scale = std::ranges::find(scales, coordinate_scale);
++	if (scale == scales.end() || !original.pipeline_layout || original.native_bindings || !state.ps_plain) return {};
++	auto& pipelines = m_playroom_map_pipelines[static_cast<size_t>(scale - scales.begin())];
++	auto [entry, inserted] = pipelines.try_emplace(&original);
++	if (!inserted) return entry->second;
++
++	auto stages = DrawGraphicsStages(state);
++	if (stages[3] == nullptr || stages[3]->playroom_map_spirv.empty()) return {};
++	const auto code = ScalePlayroomMapFragCoord(stages[3]->playroom_map_spirv, coordinate_scale);
++	if (code.empty()) return {};
++	ShaderModule pixel = *stages[3];
++	pixel.module = nullptr;
++	const vk::ShaderModuleCreateInfo create {.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()};
++	if (m_graphics.device.createShaderModule(&create, nullptr, &pixel.module) != vk::Result::eSuccess) return {};
++	stages[3] = &pixel;
++	const auto key = DrawGraphicsKey(m_graphics, command, state, targets, stages);
++	vk::Pipeline pipeline;
++	const auto result = CreateGraphicsPipelineWhole(m_graphics, original, key, stages, {}, {}, pipeline);
++	m_graphics.device.destroyShaderModule(pixel.module, nullptr);
++	if (result != vk::Result::eSuccess) {
++		m_graphics.device.destroyPipeline(pipeline, nullptr);
++		return {};
++	}
++	entry->second = pipeline;
++	return pipeline;
++}
++#endif
++
++PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
++                                                            const DrawRenderState& state,
++                                                            const DrawTargets&     targets,
++                                                            bool                   allow_async,
++                                                            bool                   native_bindings) {
++	const auto& depth         = targets.depth;
++	const auto& ps_input_info = state.ps_input_info;
++	const auto& vs_input_info = state.VertexStages().front();
++	const bool ps_active      = state.ps_active;
++	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
++#if defined(ANYPS5_KYTY)
++	if (m_libraries != nullptr &&
++	    (m_libraries->OptimizedReady() != m_optimized_seen ||
++	     (!m_optimized_deferred.empty() &&
++	      m_graphics_pipelines.size() + m_native_graphics_pipelines.size() != m_optimized_scanned))) {
++		ApplyOptimizedPipelines();
++	}
++#endif
++	const auto stages = DrawGraphicsStages(state);
++	if (!SampledDescriptorBudgetFits(stages)) return nullptr;
++	const auto key = DrawGraphicsKey(m_graphics, command, state, targets, stages);
++
+ 	if (native_bindings) {
+ 		if (auto iter = m_native_graphics_pipelines.find(key); iter != m_native_graphics_pipelines.end()) {
+ 			return &iter->second;
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 328579b8c2..c00775ad2d 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -486,6 +486,9 @@ public:
+ 	                              const DrawTargets& targets, bool allow_async = false,
+ 	                              bool native_bindings = false);
+ #if defined(ANYPS5_KYTY)
++	[[nodiscard]] vk::Pipeline GetPlayroomMapPipeline(const CommandBuffer& command, const DrawRenderState& state,
++	                                                 const DrawTargets& targets, const Pipeline& original,
++	                                                 std::array<float, 2> coordinate_scale);
+ 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
+ 	void SetRenderContext(RenderContext* context) { m_render = context; }
+ 	enum class AsyncDraw : uint8_t {
+@@ -622,6 +625,9 @@ private:
+ 	bool                          m_driver_cache_dirty = false;
+ 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
+ 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
++#if defined(ANYPS5_KYTY)
++	std::array<std::unordered_map<const Pipeline*, vk::Pipeline>, 4> m_playroom_map_pipelines;
++#endif
+ 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
+ 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts KYTY_GUARDED_BY(m_program_lock);
+ 	GraphicsPipelineKey m_last_graphics_key {};
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
+index 02edd14e1c..b6009b170a 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
+@@ -332,6 +332,11 @@ std::shared_ptr<const ShaderModule> MakePlainModule(const ShaderModule&       mo
+ 	plain->vertex_formats  = module.vertex_formats;
+ 	plain->rect_parameters = module.rect_parameters;
+ 	plain->spirv_words     = static_cast<uint32_t>(spirv.size());
++#if defined(ANYPS5_KYTY)
++	if (module.info.stage == ShaderType::Pixel && module.info.shader_hash == PlayroomMapPixelShader) {
++		plain->playroom_map_spirv.assign(spirv.begin(), spirv.end());
++	}
++#endif
+ 	return plain;
+ }
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h
+index 140e495bf7..9af8644744 100644
+--- a/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h
+@@ -41,9 +41,13 @@ struct ShaderModule {
+ 	mutable bool                                 pipeline_requested = false;
+ 	bool                                         shared_variant     = false;
+ 	bool                                         linked_prepared    = false;
++	std::vector<uint32_t>                        playroom_map_spirv;
+ #endif
+ };
+ 
+ inline constexpr uint64_t PlainModuleIdXor = 0x9e3779b97f4a7c15ull;
++#if defined(ANYPS5_KYTY)
++inline constexpr uint64_t PlayroomMapPixelShader = 0xa7936e8f7a49f9baull;
++#endif
+ 
+ }
+diff --git a/core/kyty/graphics/host_gpu/renderer/pipeline/playroomMapSpirv.h b/core/kyty/graphics/host_gpu/renderer/pipeline/playroomMapSpirv.h
+new file mode 100644
+index 0000000000..760e320610
+--- /dev/null
++++ b/core/kyty/graphics/host_gpu/renderer/pipeline/playroomMapSpirv.h
+@@ -0,0 +1,139 @@
++#pragma once
++
++#include <spirv/unified1/spirv.hpp>
++
++#include <array>
++#include <bit>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <span>
++#include <vector>
++
++namespace Libs::Graphics {
++
++inline std::vector<uint32_t> ScalePlayroomMapFragCoord(std::span<const uint32_t> spirv,
++                                                       std::array<float, 2> coordinate_scale) {
++	constexpr size_t header_size = 5;
++	if (spirv.size() < header_size || spirv[0] != spv::MagicNumber || spirv[3] == 0 ||
++	    spirv[3] > std::numeric_limits<uint32_t>::max() - 4 ||
++	    !(coordinate_scale[0] > 0.0f && coordinate_scale[0] < 1.0f) ||
++	    !(coordinate_scale[1] > 0.0f && coordinate_scale[1] < 1.0f)) {
++		return {};
++	}
++	const auto opcode = [](uint32_t word) { return static_cast<spv::Op>(word & spv::OpCodeMask); };
++	const auto encode = [](spv::Op op, uint32_t count) { return (count << spv::WordCountShift) | op; };
++	std::vector<std::span<const uint32_t>> instructions;
++	uint32_t frag_coord = 0;
++	size_t first_function = 0;
++	bool fragment_entry = false;
++	for (size_t offset = header_size; offset < spirv.size();) {
++		const auto count = spirv[offset] >> spv::WordCountShift;
++		if (count == 0 || count > spirv.size() - offset) return {};
++		const auto inst = spirv.subspan(offset, count);
++		const auto op = opcode(inst[0]);
++		if (op == spv::OpDecorate && count == 4 && inst[2] == spv::DecorationBuiltIn &&
++		    inst[3] == spv::BuiltInFragCoord) {
++			if (frag_coord != 0 || inst[1] == 0 || inst[1] >= spirv[3]) return {};
++			frag_coord = inst[1];
++		}
++		if (op == spv::OpEntryPoint) {
++			if (count < 4 || fragment_entry || inst[1] != spv::ExecutionModelFragment) return {};
++			fragment_entry = true;
++		}
++		if (op == spv::OpFunction && first_function == 0) first_function = offset;
++		instructions.push_back(inst);
++		offset += count;
++	}
++	if (!fragment_entry || frag_coord == 0 || first_function == 0) return {};
++
++	uint32_t vector_pointer = 0;
++	uint32_t vector_type = 0;
++	uint32_t float_type = 0;
++	for (const auto inst: instructions) {
++		if (opcode(inst[0]) == spv::OpVariable && inst.size() == 4 && inst[2] == frag_coord &&
++		    inst[3] == spv::StorageClassInput) vector_pointer = inst[1];
++	}
++	for (const auto inst: instructions) {
++		if (opcode(inst[0]) == spv::OpTypePointer && inst.size() == 4 && inst[1] == vector_pointer &&
++		    inst[2] == spv::StorageClassInput) vector_type = inst[3];
++	}
++	for (const auto inst: instructions) {
++		if (opcode(inst[0]) == spv::OpTypeVector && inst.size() == 4 && inst[1] == vector_type && inst[3] == 4) {
++			float_type = inst[2];
++		}
++	}
++	if (float_type == 0) return {};
++
++	uint32_t scalar_pointer = 0;
++	bool float32 = false;
++	for (const auto inst: instructions) {
++		if (opcode(inst[0]) == spv::OpTypePointer && inst.size() == 4 && inst[2] == spv::StorageClassInput &&
++		    inst[3] == float_type) scalar_pointer = inst[1];
++		if (opcode(inst[0]) == spv::OpTypeFloat && inst.size() == 3 && inst[1] == float_type && inst[2] == 32) {
++			float32 = true;
++		}
++	}
++	if (!float32 || scalar_pointer == 0) return {};
++
++	std::array<uint32_t, 2> component_pointers {};
++	for (const auto inst: instructions) {
++		const auto op = opcode(inst[0]);
++		if ((op != spv::OpAccessChain && op != spv::OpInBoundsAccessChain && op != spv::OpPtrAccessChain &&
++		     op != spv::OpInBoundsPtrAccessChain) || inst.size() < 4 || inst[3] != frag_coord) continue;
++		if (op != spv::OpAccessChain || inst.size() != 5 || inst[1] != scalar_pointer || inst[2] == 0) return {};
++		bool found = false;
++		for (const auto constant: instructions) {
++			if (opcode(constant[0]) != spv::OpConstant || constant.size() != 4 || constant[2] != inst[4]) continue;
++			const auto component = constant[3];
++			if (component >= component_pointers.size() || component_pointers[component] != 0) return {};
++			component_pointers[component] = inst[2];
++			found = true;
++			break;
++		}
++		if (!found) return {};
++	}
++	if (component_pointers[0] == 0 || component_pointers[1] == 0 || component_pointers[0] == component_pointers[1]) {
++		return {};
++	}
++
++	std::array<size_t, 2> loads {};
++	for (const auto inst: instructions) {
++		if (opcode(inst[0]) != spv::OpLoad || inst.size() < 4) continue;
++		if (inst[3] == frag_coord) return {};
++		for (size_t axis = 0; axis < loads.size(); ++axis) {
++			if (inst[3] != component_pointers[axis]) continue;
++			if (inst.size() != 4 || inst[1] != float_type || inst[2] == 0 || inst[2] >= spirv[3] || loads[axis] != 0) {
++				return {};
++			}
++			loads[axis] = static_cast<size_t>(inst.data() - spirv.data());
++			if (loads[axis] <= first_function) return {};
++		}
++	}
++	if (loads[0] == 0 || loads[1] == 0) return {};
++
++	std::vector<uint32_t> result(spirv.begin(), spirv.begin() + header_size);
++	result.reserve(spirv.size() + 18);
++	const uint32_t scale_id = spirv[3];
++	result[3] += 4;
++	for (const auto inst: instructions) {
++		const auto offset = static_cast<size_t>(inst.data() - spirv.data());
++		if (offset == first_function) {
++			result.insert(result.end(), {encode(spv::OpConstant, 4), float_type, scale_id,
++			                             std::bit_cast<uint32_t>(coordinate_scale[0])});
++			result.insert(result.end(), {encode(spv::OpConstant, 4), float_type, scale_id + 1,
++			                             std::bit_cast<uint32_t>(coordinate_scale[1])});
++		}
++		if (offset == loads[0] || offset == loads[1]) {
++			const uint32_t axis = offset == loads[0] ? 0 : 1;
++			const uint32_t raw_id = scale_id + 2 + axis;
++			result.insert(result.end(), {inst[0], float_type, raw_id, inst[3]});
++			result.insert(result.end(), {encode(spv::OpFMul, 5), float_type, inst[2], raw_id, scale_id + axis});
++		} else {
++			result.insert(result.end(), inst.begin(), inst.end());
++		}
++	}
++	return result;
++}
++
++}
+diff --git a/core/kyty/graphics/host_gpu/renderer/render.h b/core/kyty/graphics/host_gpu/renderer/render.h
+index 0ac4cb32cc..1962c821d1 100644
+--- a/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -249,7 +249,9 @@ public:
+ 	void                           RebindImages(PreparedBindings& bindings);
+ 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+ 	                    const PipelineCache::Pipeline&     pipeline,
+-	                    std::span<PreparedBindings* const> bindings);
++	                    std::span<PreparedBindings* const> bindings,
++	                    const PreparedBindings* override_stage = nullptr,
++	                    std::array<vk::ImageView, 2> image_overrides = {});
+ 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+ 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
+ 	                                            bool        table_candidate = false,
+@@ -595,6 +597,31 @@ private:
+ 	                                           const Pssr::Request& request, Dlss::Inputs& inputs,
+ 	                                           bool reset);
+ 	static void ReleaseUpscalerFeature(UpscalerFeature* feature);
++#if defined(ANYPS5_KYTY)
++	struct PlayroomDlss;
++	[[nodiscard]] static bool PlayroomCompositeEnabled();
++	[[nodiscard]] bool PlayroomDlssPending() const;
++	void EvaluatePlayroomDlss(CommandBuffer& buffer, const TextureBinding& color,
++	                            const TextureBinding& motion, TableImageRef depth,
++	                            uint64_t depth_address, const RenderColorInfo& taa_target,
++	                            float jitter_x, float jitter_y, uint64_t flip);
++	[[nodiscard]] vk::ImageView ComposePlayroomScene(CommandBuffer& buffer, const TextureBinding& scene,
++	                                               vk::Extent2D output, uint64_t flip);
++	struct PlayroomHud;
++	[[nodiscard]] static bool PlayroomHudEnabled();
++	[[nodiscard]] bool ObservePlayroomHudDraw(const DrawTargets& targets);
++	[[nodiscard]] bool PlayroomMapReplayReady();
++	[[nodiscard]] vk::Extent2D PlayroomHudSize() const;
++	[[nodiscard]] vk::ImageView PreparePlayroomHud(CommandBuffer& buffer, const RenderColorInfo& target,
++	                                               const RenderState& rendering, uint32_t guest_read_bindings);
++	void PlayroomHudFeedbackBarrier(CommandBuffer& buffer, bool before_replay);
++	[[nodiscard]] vk::ImageView SelectPlayroomHud(CommandBuffer& buffer, const TextureBinding& hud,
++	                                              vk::Extent2D output, uint64_t flip);
++	void NotePlayroomHudFallback(const char* reason);
++	void TrackPlayroomTemporalInputs(CommandBuffer& buffer, const DrawRenderState& state,
++	                              const PreparedBindings& pixel,
++	                              std::span<PreparedBindings* const> vertex, const DrawTargets& targets);
++#endif
+ 
+ 	struct UpscalerContext {
+ 		uint64_t         context;
+@@ -623,6 +650,11 @@ private:
+ 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
+ 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+ 	std::vector<UpscalerContext>          m_upscaler_contexts;
++#if defined(ANYPS5_KYTY)
++	PlayroomDlss*             m_playroom_dlss = nullptr;
++	PlayroomHud*                          m_playroom_hud = nullptr;
++
++#endif
+ 	TableResolutions                      m_table_resolutions;
+ 	std::deque<TableElements>             m_retired_table_elements;
+ 	size_t                                m_table_element_count = 0;
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+index d56d098aef..53cd078139 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -52,6 +52,7 @@
+ #include <bit>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <memory>
+@@ -2119,6 +2120,155 @@ static uint64_t DrawStateTemplateKey(uint64_t state_key, const DrawTargets& targ
+ 	return key != 0 ? key : 1;
+ }
+ 
++#if defined(ANYPS5_KYTY)
++static constexpr uint64_t playroom_taa_shader = 0x1c9c91358bdb22b4ull;
++static constexpr uint64_t playroom_composite_shader = 0xf310a1b5d5b8da19ull;
++static constexpr uint64_t playroom_hud_vertex = 0x830ee86533fd1f7eull;
++static constexpr uint64_t playroom_map_vertex = 0xc599048e35c99a43ull;
++static constexpr uint64_t playroom_map_model_vertex = 0x4110bfb3ac5863d4ull;
++static constexpr uint64_t playroom_map_mesh_shader = 0x30d82d394adf5bb4ull;
++static constexpr uint64_t playroom_hud_quad = 0x77d5cd96c413f8c2ull;
++static constexpr uint64_t playroom_hud_glyphs = 0xc32ae682985a613bull;
++static constexpr uint64_t playroom_hud_interpolated = 0xf582d32e1dceba53ull;
++static constexpr uint64_t playroom_hud_overlay = 0xe856dec256b19954ull;
++
++static bool PlayroomHudViewport(const DynamicState& state, const RenderState& rendering) {
++	if (state.num_viewports != 1 || state.num_scissors != 1) return false;
++	const auto& viewport = state.viewports[0];
++	const auto& scissor = state.scissors[0];
++	const auto width = static_cast<float>(rendering.width);
++	const auto height = static_cast<float>(rendering.height);
++	return viewport.x == 0.0f && viewport.width == width &&
++	       ((viewport.y == 0.0f && viewport.height == height) ||
++	        (viewport.y == height && viewport.height == -height)) &&
++	       scissor.offset.x >= 0 && scissor.offset.y >= 0 && scissor.extent.width != 0 &&
++	       scissor.extent.height != 0 &&
++	       static_cast<uint64_t>(scissor.offset.x) + scissor.extent.width <= rendering.width &&
++	       static_cast<uint64_t>(scissor.offset.y) + scissor.extent.height <= rendering.height;
++}
++struct PlayroomCameraSample {
++	float projection_x;
++	float projection_y;
++};
++
++static std::optional<PlayroomCameraSample>
++ReadPlayroomCamera(std::span<PreparedBindings* const> vertex, unsigned& reads_remaining) {
++	constexpr size_t min_bytes = 128;
++	constexpr size_t max_bytes = 1024;
++	constexpr size_t max_bindings = 32;
++	std::array<float, max_bytes / sizeof(float)> words {};
++	for (const auto* stage: vertex) {
++		const size_t bindings = std::min(stage->buffer_sources.size(), max_bindings);
++		for (const auto& source: std::span {stage->buffer_sources.data(), bindings}) {
++			if (reads_remaining == 0) return std::nullopt;
++			if (source.size < min_bytes || source.size > max_bytes || source.address == 0 ||
++			    source.address % alignof(float) != 0 || source.size % sizeof(float) != 0) {
++				continue;
++			}
++			--reads_remaining;
++			if (!Libs::LibKernel::Memory::TryReadGpuCleanBacking(source.address, words.data(), source.size)) {
++				continue;
++			}
++			const size_t count = source.size / sizeof(float);
++			for (size_t at = 16; at + 16 <= count; at += 4) {
++				const auto* view = words.data() + at - 16;
++				const auto* projection = words.data() + at;
++				if (view[3] != 0.0f || view[7] != 0.0f || view[11] != 0.0f || view[15] != 1.0f ||
++				    projection[11] != -1.0f || projection[15] != 0.0f || projection[0] <= 0.0f ||
++				    projection[5] <= 0.0f || projection[14] == 0.0f ||
++				    !std::all_of(view, projection + 16, [](float value) { return std::isfinite(value); })) {
++					continue;
++				}
++				return PlayroomCameraSample {projection[8], projection[9]};
++			}
++		}
++	}
++	return std::nullopt;
++}
++
++void RenderExecutor::TrackPlayroomTemporalInputs(CommandBuffer& buffer, const DrawRenderState& state,
++                                               const PreparedBindings& pixel,
++                                               std::span<PreparedBindings* const> vertex,
++                                               const DrawTargets& targets) {
++	if (!PlayroomDlssPending()) return;
++
++	struct FrameState {
++		uint64_t flip = 0;
++		uint64_t motion_writer = 0;
++		uint64_t depth = 0;
++		TableImageRef depth_image;
++		unsigned reads_remaining = 8;
++		bool reported = false;
++		std::optional<PlayroomCameraSample> camera;
++	};
++	struct TemporalInputs {
++		const RenderContext* context = nullptr;
++		uint64_t learned_motion = 0;
++		vk::Extent2D extent = {};
++		FrameState frame;
++	};
++	static thread_local TemporalInputs inputs;
++	const auto& context = buffer.GetContext();
++	if (inputs.context != &context) {
++		inputs = {};
++		inputs.context = &context;
++	}
++	const uint64_t flip = context.FlipNumber();
++	auto& frame = inputs.frame;
++	if (frame.flip != flip) {
++		frame = {};
++		frame.flip = flip;
++	}
++
++	if (state.ps_active && state.ps_input_info.stage.module->info.shader_hash == playroom_taa_shader) {
++		if (pixel.images.size() != 3 || targets.color_count != 2) return;
++		const auto& motion = pixel.images[0].desc.info;
++		const auto& color = pixel.images[1].desc.info;
++		if (motion.data.Empty() || color.data.Empty() || motion.pixel_format != vk::Format::eR16G16Sfloat ||
++		    motion.extent.width != color.extent.width || motion.extent.height != color.extent.height ||
++		    motion.extent.width < 128 || motion.extent.height < 128) {
++			return;
++		}
++		inputs.learned_motion = motion.data.address;
++		inputs.extent = vk::Extent2D {motion.extent.width, motion.extent.height};
++		if (frame.reported) return;
++		frame.reported = true;
++		if (!frame.camera || frame.motion_writer != inputs.learned_motion) return;
++		const auto& camera = *frame.camera;
++		const float jitter_x = -camera.projection_x * (motion.extent.width * 0.5f);
++		const float jitter_y = camera.projection_y * (motion.extent.height * 0.5f);
++		EvaluatePlayroomDlss(buffer, pixel.images[1], pixel.images[0], frame.depth_image,
++		                     frame.depth, targets.colors[0], jitter_x, jitter_y, flip);
++		return;
++	}
++
++	const auto& depth = targets.depth;
++	const auto& info = depth.desc.info;
++	if (inputs.learned_motion == 0 || frame.camera || frame.reads_remaining == 0 ||
++	    targets.color_count < 2 || !depth.image_id || !depth.depth_write_enable || info.data.Empty() ||
++	    !info.IsDepth()) {
++		return;
++	}
++	const auto extent = info.MipExtent(depth.desc.view_info.base_level);
++	if (extent.width != inputs.extent.width || extent.height != inputs.extent.height) return;
++	const auto colors = std::span {targets.colors, targets.color_count}.subspan(1);
++	const auto writer = std::ranges::find_if(colors, [&](const RenderColorInfo& target) {
++		return target.image_id && target.desc.info.data.address == inputs.learned_motion &&
++		       target.Extent() == inputs.extent;
++	});
++	if (writer == colors.end()) return;
++	frame.camera = ReadPlayroomCamera(vertex, frame.reads_remaining);
++	if (frame.camera) {
++		frame.motion_writer = writer->desc.info.data.address;
++		frame.depth = info.data.address;
++		if (const auto* image = m_context.GetTextureCache().m_slot_images.try_get(depth.image_id)) {
++			frame.depth_image = {depth.image_id, image->serial};
++		}
++	}
++}
++
++#endif
++
+ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
+                                          const DrawRenderState& state, const DrawEmitInfo& emit,
+                                          const DrawIndexBufferSource& index_source) {
+@@ -2133,6 +2283,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 	const auto& mesh          = state.vertex_info[0].mesh;
+ 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
+ 	uint32_t    mesh_groups   = 0;
++	uint32_t    mesh_rows     = 0;
+ 	if (mesh_active) {
+ 		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
+ 		static std::atomic_bool restart_warned = false;
+@@ -2160,10 +2311,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
+ 			     draw.instance_count);
+ 		}
++		mesh_rows = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
++		                                     limits.maxMeshWorkGroupTotalCount, mesh_groups);
+ 	}
+ 
+ #if defined(ANYPS5_KYTY)
+-	if (state.ps_active && state.ps_input_info.target_packed_blend_mask != 0u) {
++	const bool playroom_final = state.ps_active &&
++	                            state.ps_input_info.stage.module->info.shader_hash == playroom_composite_shader;
++	const bool playroom_composite = playroom_final && PlayroomCompositeEnabled();
++	const bool playroom_hud_composite = playroom_final && PlayroomHudEnabled();
++	const bool playroom_map_pixel = PlayroomHudEnabled() && state.ps_active &&
++	                                state.ps_input_info.stage.module->info.shader_hash == PlayroomMapPixelShader;
++	if (state.ps_active && (playroom_composite || playroom_hud_composite ||
++	                        playroom_map_pixel ||
++	                        state.ps_input_info.target_packed_blend_mask != 0u)) {
+ 		m_draw_resource_key = 0;
+ 	}
+ #endif
+@@ -2290,6 +2451,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 	}
+ 	vk::ImageAspectFlags feedback_aspects;
+ 	RenderState rendering_state;
++#if defined(ANYPS5_KYTY)
++	const bool hud_target = PlayroomHudEnabled() && ObservePlayroomHudDraw(*m_draw_targets);
++#endif
+ 	const bool targets_from_template = template_held && state_template != nullptr &&
+ 	                                   state_template->targets_valid && TakeTemplateTargets(*state_template);
+ 	if (targets_from_template) {
+@@ -2325,6 +2489,30 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 	if (state.ps_active) {
+ 		PrepareDrawRayTracing(m_context, buffer, bindings.pixel);
+ 	}
++	vk::ImageView scene_override;
++	vk::ImageView hud_override;
++#if defined(ANYPS5_KYTY)
++	if ((playroom_composite || playroom_hud_composite) && !pipeline.uses_image_heap && !feedback_aspects &&
++	    m_draw_targets->color_count == 1 && m_draw_targets->colors[0].target_slot == 0 &&
++	    bindings.pixel.images.size() == 2 && bindings.pixel.table_images.empty()) {
++		const auto& resources = state.ps_input_info.stage.module->info.info.images;
++		const auto sampled_image = [&](size_t index) {
++			if (index >= resources.size()) return false;
++			const auto& image = resources[index];
++			return image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled &&
++			       image.sample_access_only && image.mip_count == 1 && !image.heap &&
++			       image.table == ShaderRecompiler::IR::ImageResource::NoImageTable;
++		};
++		const auto output = m_draw_targets->colors[0].Extent();
++		const auto flip = m_context.FlipNumber();
++		if (playroom_composite && sampled_image(0)) {
++			scene_override = ComposePlayroomScene(buffer, bindings.pixel.images[0], output, flip);
++		}
++		if (playroom_hud_composite && sampled_image(1)) {
++			hud_override = SelectPlayroomHud(buffer, bindings.pixel.images[1], output, flip);
++		}
++	}
++#endif
+ 	auto vk_buffer = buffer.Handle();
+ 	if (!mesh_active) {
+ 		CommitVertexBuffers(vk_buffer, vertex_bindings);
+@@ -2335,7 +2523,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 	} else {
+ 		m_commit_capture =
+ 		    template_held && state_template != nullptr && TemplateCommitsSupported() ? state_template : nullptr;
+-		CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
++		CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages,
++		               scene_override || hud_override ? &bindings.pixel : nullptr,
++		               {scene_override, hud_override});
+ 		m_commit_capture = nullptr;
+ 	}
+ 	if (store_template) {
+@@ -2405,15 +2595,119 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 		buffer.EndRendering();
+ 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
+ 	}
++#if defined(ANYPS5_KYTY)
++	vk::ImageView hud_replay;
++	vk::Pipeline hud_pipeline;
++	uint32_t hud_feedback_reads = 0;
++	if (hud_target) {
++		const auto* vertex_module = vertex_stages.size() == 1 ? state.vertex_info[0].stage.module : nullptr;
++		const uint64_t vs = vertex_module ? vertex_module->info.shader_hash : 0;
++		const uint64_t ps = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0;
++		const bool map_mesh = vs == playroom_map_mesh_shader && ps == PlayroomMapPixelShader;
++		const bool map_model = (vs == playroom_map_model_vertex && ps == PlayroomMapPixelShader) || map_mesh;
++		const bool direct_mesh = map_mesh && !mesh_task && draw.instance_count <= mesh_rows;
++		const bool replay_ready = !map_model || PlayroomMapReplayReady();
++		const bool verified = (vs == playroom_hud_vertex &&
++		                       (ps == playroom_hud_quad || ps == playroom_hud_glyphs ||
++		                        ps == playroom_hud_interpolated || ps == playroom_hud_overlay)) ||
++		                      (vs == playroom_map_vertex && ps == playroom_hud_quad) || map_model;
++		if (replay_ready && (!verified || !state.ps_plain)) {
++			char reason[128];
++			std::snprintf(reason, sizeof(reason), "%s vs=%016" PRIx64 " ps=%016" PRIx64,
++			              verified ? "HUD pixel shader may write mip statistics" : "unrecognized HUD draw", vs, ps);
++			NotePlayroomHudFallback(reason);
++		} else if (replay_ready && (!mesh_active || direct_mesh) && emit.indirect.address == 0 && !shader_write_stages &&
++		           !pipeline.uses_image_heap && !feedback_aspects && !query_bias &&
++		           m_draw_targets->color_count == 1 && !m_draw_targets->depth.image_id &&
++		           PlayroomHudViewport(dynamic_state, rendering) &&
++		           DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
++		           std::ranges::none_of(stages, [](const auto* stage) { return stage->gds.buffer != nullptr; })) {
++			if (map_model) {
++				const auto extent = PlayroomHudSize();
++				const std::array scale {
++				    static_cast<float>(rendering.width) / extent.width,
++				    static_cast<float>(rendering.height) / extent.height};
++				hud_pipeline = m_context.GetPipelineCache().GetPlayroomMapPipeline(
++				    buffer, state, *m_draw_targets, pipeline, scale);
++			}
++			if (map_model && !hud_pipeline) {
++				NotePlayroomHudFallback("map shader coordinate replay pipeline unavailable");
++			} else {
++				const auto& target = m_draw_targets->colors[0];
++				const auto target_ref = target.TableImage();
++				bool guest_reads_valid = true;
++				if (map_model) {
++					for (const auto* stage: stages) {
++						for (const auto& texture: stage->images) {
++							if (texture.TableImage() != target_ref) continue;
++							++hud_feedback_reads;
++							const auto& view = texture.desc.view_info;
++							guest_reads_valid &= texture.desc.type == TextureCache::BindingType::Texture &&
++							                     texture.layout == vk::ImageLayout::eGeneral &&
++							                     view.base_level == 0 && view.level_count == 1 &&
++							                     view.base_layer == 0 && view.layer_count == 1;
++						}
++						guest_reads_valid &= std::ranges::none_of(stage->table_images, [&](const auto* texture) {
++							return texture->TableImage() == target_ref;
++						});
++					}
++				}
++				if (guest_reads_valid) {
++					hud_replay = PreparePlayroomHud(buffer, target, rendering, hud_feedback_reads);
++				} else {
++					NotePlayroomHudFallback("unsupported map HUD attachment sampling");
++				}
++			}
++		} else if (replay_ready) {
++			NotePlayroomHudFallback("unsupported HUD draw state");
++		}
++	}
++	const auto replay_hud = [&] {
++		const auto extent = PlayroomHudSize();
++		const auto scale_x = static_cast<double>(extent.width) / rendering.width;
++		const auto scale_y = static_cast<double>(extent.height) / rendering.height;
++		auto viewport = dynamic_state.viewports[0];
++		viewport.width = static_cast<float>(extent.width);
++		viewport.height = std::copysign(static_cast<float>(extent.height), viewport.height);
++		viewport.y = viewport.height < 0 ? static_cast<float>(extent.height) : 0.0f;
++		auto scissor = dynamic_state.scissors[0];
++		const auto right = std::lround((scissor.offset.x + scissor.extent.width) * scale_x);
++		const auto bottom = std::lround((scissor.offset.y + scissor.extent.height) * scale_y);
++		scissor.offset.x = static_cast<int32_t>(std::lround(scissor.offset.x * scale_x));
++		scissor.offset.y = static_cast<int32_t>(std::lround(scissor.offset.y * scale_y));
++		scissor.extent.width = static_cast<uint32_t>(right - scissor.offset.x);
++		scissor.extent.height = static_cast<uint32_t>(bottom - scissor.offset.y);
++		RenderState hud_rendering = rendering;
++		hud_rendering.width = extent.width;
++		hud_rendering.height = extent.height;
++		hud_rendering.color_attachments[0].image_view = hud_replay;
++		hud_rendering.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
++		buffer.BeginRendering(hud_rendering);
++		if (hud_pipeline) vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, hud_pipeline);
++		vk_buffer.setViewportWithCount(1, &viewport);
++		vk_buffer.setScissorWithCount(1, &scissor);
++		if (mesh_active) {
++			vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
++		} else {
++			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
++		}
++		buffer.EndRendering();
++		vk_buffer.setViewportWithCount(1, dynamic_state.viewports.data());
++		vk_buffer.setScissorWithCount(1, dynamic_state.scissors.data());
++	};
++	if (hud_replay && hud_feedback_reads != 0) {
++		PlayroomHudFeedbackBarrier(buffer, true);
++		replay_hud();
++		PlayroomHudFeedbackBarrier(buffer, false);
++	}
++#endif
+ 	buffer.BeginRendering(rendering);
+ 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+ 	m_context.NoteFirstGuestCommand(false);
+ 	if (mesh_task) {
+ 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+ 	} else if (mesh_active) {
+-		const auto  rows   = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
+-		                                                limits.maxMeshWorkGroupTotalCount, mesh_groups);
+-		MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
++		MeshDrawSplit::ForEachDraw(draw.instance_count, mesh_rows, [&](uint32_t first, uint32_t count) {
+ 			if (first != 0) {
+ 				vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+ 				                        (PushData::MeshDrawDwordCount - 1u) * sizeof(uint32_t),
+@@ -2440,6 +2734,27 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
+ 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
+ 		                       emit.indirect.count, emit.indirect.stride);
+ 	}
++#if defined(ANYPS5_KYTY)
++	if (hud_override != nullptr) {
++		static thread_local unsigned samples = 0;
++		static thread_local uint64_t next_sample = 0;
++		const auto flip = m_context.FlipNumber();
++		if (samples < 20 && flip >= next_sample) {
++			const auto extent = m_draw_targets->colors[0].Extent();
++			const auto source = bindings.pixel.images[1].desc.info.extent;
++			std::fprintf(stderr, "[playroom-native-hud] flip=%" PRIu64 " final HUD=%ux%u guest HUD=%ux%u\n",
++			             flip, extent.width, extent.height, source.width, source.height);
++			++samples;
++			next_sample = flip + 120;
++		}
++	}
++	TrackPlayroomTemporalInputs(buffer, state, bindings.pixel, stages.first(vertex_stages.size()),
++	                         *m_draw_targets);
++#endif
++
++#if defined(ANYPS5_KYTY)
++	if (hud_replay && hud_feedback_reads == 0) replay_hud();
++#endif
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+ 
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp b/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
+index 9b4f26cfd6..59f4d67280 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
+@@ -1,5 +1,9 @@
+ #include "common/assert.h"
++#include "common/emulatorConfig.h"
+ #include "common/threads.h"
++#if defined(ANYPS5_KYTY)
++#include "gpu_blit_shaders/gpu_playroom_mix_spv.h"
++#endif
+ #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
+ #include "graphics/guest_gpu/pssr.h"
+ #include "graphics/host_gpu/graphicContext.h"
+@@ -12,6 +16,10 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <cinttypes>
++#include <cmath>
++#include <cstdio>
+ #include <mutex>
+ #include <optional>
+ 
+@@ -75,11 +83,664 @@ struct RenderExecutor::UpscalerFeature {
+ 	bool                               failed  = false;
+ };
+ 
++#if defined(ANYPS5_KYTY)
++namespace {
++
++struct PlayroomDlssProfile {
++	Config::PlayroomDlssMode mode;
++	int32_t ngx_mode;
++	vk::Extent3D input;
++	vk::Extent3D output;
++};
++
++constexpr vk::Extent3D playroom_uhd {3840, 2160, 1};
++constexpr vk::Extent3D playroom_fhd {1920, 1080, 1};
++using PlayroomMode = Config::PlayroomDlssMode;
++constexpr std::array playroom_profiles {
++	PlayroomDlssProfile {PlayroomMode::Quality, Dlss::MAX_QUALITY, {2560, 1440, 1}, playroom_uhd},
++	PlayroomDlssProfile {PlayroomMode::Balanced, Dlss::BALANCED, {2224, 1252, 1}, playroom_uhd},
++	PlayroomDlssProfile {PlayroomMode::Performance, Dlss::MAX_PERFORMANCE, {1920, 1080, 1}, playroom_uhd},
++	PlayroomDlssProfile {PlayroomMode::UltraPerformance, Dlss::ULTRA_PERFORMANCE, {1280, 720, 1}, playroom_uhd},
++	PlayroomDlssProfile {PlayroomMode::Quality, Dlss::MAX_QUALITY, {1280, 720, 1}, playroom_fhd},
++	PlayroomDlssProfile {PlayroomMode::Balanced, Dlss::BALANCED, {1112, 626, 1}, playroom_fhd},
++	PlayroomDlssProfile {PlayroomMode::Performance, Dlss::MAX_PERFORMANCE, {960, 540, 1}, playroom_fhd},
++	PlayroomDlssProfile {PlayroomMode::UltraPerformance, Dlss::ULTRA_PERFORMANCE, {640, 360, 1}, playroom_fhd},
++};
++
++const PlayroomDlssProfile* FindPlayroomProfile(vk::Extent3D input) {
++	const auto mode = Config::GetPlayroomDlssMode();
++	const auto profile = std::ranges::find_if(playroom_profiles, [&](const auto& candidate) {
++		return candidate.mode == mode && candidate.input == input;
++	});
++	return profile != playroom_profiles.end() ? &*profile : nullptr;
++}
++constexpr auto playroom_color_format = vk::Format::eR16G16B16A16Sfloat;
++constexpr auto playroom_color_aspect = vk::ImageAspectFlagBits::eColor;
++constexpr vk::ImageSubresourceRange playroom_color_range {playroom_color_aspect, 0, 1, 0, 1};
++
++bool IsPlayroomColor(const Image* image, vk::Extent3D extent, vk::ImageUsageFlags usage) {
++	return image != nullptr && image->registered && !image->binding.needs_rebind &&
++	       image->backing.image != nullptr && image->backing.format == playroom_color_format &&
++	       image->backing.extent == extent && image->backing.samples == 1 &&
++	       image->backing.layers == 1 && image->backing.mip_levels == 1 &&
++	       (image->backing.usage & usage) == usage;
++}
++
++std::optional<Dlss::Creation> SelectPlayroomCreation(const Pssr::Request& request,
++                                                    const PlayroomDlssProfile& profile) {
++	std::lock_guard lock(g_upscaler_mutex);
++	auto* capabilities = Dlss::Capabilities();
++	if (capabilities == nullptr) return std::nullopt;
++	Dlss::Inputs settings {};
++	settings.output.width = profile.output.width;
++	settings.output.height = profile.output.height;
++	if (auto creation = Dlss::Choose(*capabilities, request, settings, true, profile.ngx_mode)) {
++		return creation;
++	}
++	return Dlss::Creation {profile.output.width, profile.output.height, request.flags & Dlss::FIXED_FLAGS,
++	                       profile.ngx_mode, request.width, request.height, request.width, request.height, true};
++}
++
++struct PlayroomImage {
++	VulkanImage backing;
++	vk::ImageView view;
++
++	bool Create(GraphicContext& graphics, vk::Extent3D extent, vk::ImageUsageFlags usage) {
++		const vk::ImageCreateInfo create {
++		    .imageType = vk::ImageType::e2D,
++		    .format = playroom_color_format,
++		    .extent = extent,
++		    .mipLevels = 1,
++		    .arrayLayers = 1,
++		    .samples = vk::SampleCountFlagBits::e1,
++		    .tiling = vk::ImageTiling::eOptimal,
++		    .usage = usage,
++		    .sharingMode = vk::SharingMode::eExclusive,
++		    .initialLayout = vk::ImageLayout::eUndefined};
++		if (!graphics.CreateImage(create, backing)) return false;
++		const vk::ImageViewCreateInfo view_info {
++		    .image = backing.image,
++		    .viewType = vk::ImageViewType::e2D,
++		    .format = backing.format,
++		    .subresourceRange = playroom_color_range};
++		return graphics.device.createImageView(&view_info, nullptr, &view) == vk::Result::eSuccess;
++	}
++
++	void Destroy(GraphicContext& graphics) {
++		graphics.device.destroyImageView(view, nullptr);
++		if (backing.image != nullptr) graphics.DeleteImage(backing);
++	}
++
++	void Transit(CommandRecorder command, vk::ImageLayout layout, vk::PipelineStageFlags2 stage,
++	             vk::AccessFlags2 access) {
++		const vk::ImageMemoryBarrier2 barrier {
++		    .srcStageMask = backing.state.pl_stage,
++		    .srcAccessMask = backing.state.access_mask,
++		    .dstStageMask = stage,
++		    .dstAccessMask = access,
++		    .oldLayout = backing.state.layout,
++		    .newLayout = layout,
++		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++		    .image = backing.image,
++		    .subresourceRange = playroom_color_range};
++		command.pipelineBarrier2(vk::DependencyInfo {.imageMemoryBarrierCount = 1,
++		                                            .pImageMemoryBarriers = &barrier});
++		backing.state = {stage, access, layout};
++	}
++};
++
++struct PlayroomComposition {
++	PlayroomImage snapshot;
++	PlayroomImage output;
++	vk::DescriptorSetLayout descriptors;
++	vk::PipelineLayout layout;
++	vk::Pipeline pipeline;
++	bool unavailable = false;
++
++	bool Create(GraphicContext& graphics, vk::Extent3D input_extent, vk::Extent3D output_extent) {
++		const auto device = graphics.device;
++		if (!snapshot.Create(graphics, input_extent,
++		                     vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled) ||
++		    !output.Create(graphics, output_extent,
++		                   vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled)) {
++			return false;
++		}
++		std::array<vk::DescriptorSetLayoutBinding, 4> bindings;
++		for (uint32_t i = 0; i < bindings.size(); ++i) {
++			bindings[i] = vk::DescriptorSetLayoutBinding {
++			    i, i == 3 ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
++			    1, vk::ShaderStageFlagBits::eCompute};
++		}
++		const vk::DescriptorSetLayoutCreateInfo descriptor_info {
++		    .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++		    .bindingCount = bindings.size(),
++		    .pBindings = bindings.data()};
++		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eCompute, 0, sizeof(uint32_t)};
++		const vk::PipelineLayoutCreateInfo layout_info {
++		    .setLayoutCount = 1,
++		    .pSetLayouts = &descriptors,
++		    .pushConstantRangeCount = 1,
++		    .pPushConstantRanges = &push};
++		if (device.createDescriptorSetLayout(&descriptor_info, nullptr, &descriptors) != vk::Result::eSuccess ||
++		    device.createPipelineLayout(&layout_info, nullptr, &layout) != vk::Result::eSuccess) {
++			return false;
++		}
++		const vk::ShaderModuleCreateInfo shader_info {
++		    .codeSize = sizeof(GPU_PLAYROOM_MIX_SPV), .pCode = GPU_PLAYROOM_MIX_SPV};
++		vk::ShaderModule shader;
++		if (device.createShaderModule(&shader_info, nullptr, &shader) != vk::Result::eSuccess) return false;
++		const vk::ComputePipelineCreateInfo create {
++		    .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = shader, .pName = "main"},
++		    .layout = layout};
++		const auto result = device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
++		device.destroyShaderModule(shader, nullptr);
++		return result == vk::Result::eSuccess;
++	}
++
++	void Destroy(GraphicContext& graphics) {
++		graphics.device.destroyPipeline(pipeline, nullptr);
++		graphics.device.destroyPipelineLayout(layout, nullptr);
++		graphics.device.destroyDescriptorSetLayout(descriptors, nullptr);
++		snapshot.Destroy(graphics);
++		output.Destroy(graphics);
++	}
++
++	void Record(vk::CommandBuffer command, vk::ImageView upscaled, vk::ImageView late,
++	            uint32_t temporal) const {
++		constexpr auto read = vk::ImageLayout::eShaderReadOnlyOptimal;
++		const std::array views {
++		    vk::DescriptorImageInfo {nullptr, upscaled, read},
++		    vk::DescriptorImageInfo {nullptr, late, read},
++		    vk::DescriptorImageInfo {nullptr, snapshot.view, read},
++		    vk::DescriptorImageInfo {nullptr, output.view, vk::ImageLayout::eGeneral}};
++		std::array<vk::WriteDescriptorSet, 4> writes {};
++		for (uint32_t i = 0; i < writes.size(); ++i) {
++			writes[i].dstBinding = i;
++			writes[i].descriptorCount = 1;
++			writes[i].descriptorType = i == 3 ? vk::DescriptorType::eStorageImage
++			                                 : vk::DescriptorType::eSampledImage;
++			writes[i].pImageInfo = &views[i];
++		}
++		command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
++		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes.size(),
++		                             writes.data());
++		command.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(temporal), &temporal);
++		command.dispatch((output.backing.extent.width + 7) / 8, (output.backing.extent.height + 7) / 8, 1);
++	}
++};
++
++}
++
++struct RenderExecutor::PlayroomDlss {
++	PlayroomImage output;
++	PlayroomComposition composition;
++	const PlayroomDlssProfile* profile;
++	std::optional<Dlss::Creation> creation;
++	Dlss::Feature* feature = nullptr;
++	uint64_t last_flip = 0;
++	std::optional<uint64_t> snapshot_flip;
++	std::optional<uint64_t> successful_flip;
++	unsigned scheduled = 0;
++	bool evaluated = false;
++	std::atomic_bool failed = false;
++};
++
++struct RenderExecutor::PlayroomHud {
++	PlayroomImage output;
++	vk::Extent3D output_extent {};
++	TableImageRef observed_image {};
++	uint64_t observed_address = 0;
++	uint64_t observed_flip = 0;
++	uint32_t draw_count = 0;
++	uint32_t replayed_count = 0;
++	TableImageRef source {};
++	vk::Image source_backing;
++	uint64_t source_flip = 0;
++	uint64_t source_writes = 0;
++	uint64_t source_sequence = 0;
++	bool allocation_failed = false;
++	uint32_t reported_fallbacks = 0;
++	uint32_t reported_preparations = 0;
++	uint32_t reported_draw_count = 0;
++	std::optional<uint64_t> first_map_flip;
++	uint64_t last_map_flip = 0;
++};
++
++bool RenderExecutor::PlayroomHudEnabled() {
++	return PlayroomCompositeEnabled();
++}
++
++vk::Extent2D RenderExecutor::PlayroomHudSize() const {
++	const auto extent = m_playroom_hud->output_extent;
++	return {extent.width, extent.height};
++}
++
++bool RenderExecutor::ObservePlayroomHudDraw(const DrawTargets& targets) {
++	auto* hud = m_playroom_hud;
++	if (hud == nullptr || hud->observed_address == 0) return false;
++	const uint64_t flip = m_context.FlipNumber();
++	if (hud->observed_flip != flip) {
++		hud->observed_flip = flip;
++		hud->draw_count = 0;
++		hud->replayed_count = 0;
++	}
++	bool observed = false;
++	for (const auto& target: std::span {targets.colors, targets.color_count}) {
++		if (target.desc.info.data.address != hud->observed_address) continue;
++		++hud->draw_count;
++		observed |= target.TableImage() == hud->observed_image;
++	}
++	if (!observed || hud->draw_count != hud->replayed_count + 1) return false;
++	if (hud->replayed_count == 0) return true;
++
++	const auto* image = hud->source.Get(m_context.GetTextureCache().m_slot_images);
++	if (hud->source_flip != flip || hud->source != hud->observed_image || image == nullptr ||
++	    image->backing.image != hud->source_backing || image->write_count != hud->source_writes ||
++	    image->gpu_write_sequence != hud->source_sequence || image->IsCpuDirty() ||
++	    image->IsBufferModified()) {
++		NotePlayroomHudFallback("guest HUD changed between draws");
++		return false;
++	}
++	return true;
++}
++
++bool RenderExecutor::PlayroomMapReplayReady() {
++	auto& hud = *m_playroom_hud;
++	const auto flip = m_context.FlipNumber();
++	if (!hud.first_map_flip || flip > hud.last_map_flip + 2) hud.first_map_flip = flip;
++	hud.last_map_flip = flip;
++	return flip - *hud.first_map_flip >= 30;
++}
++
++void RenderExecutor::NotePlayroomHudFallback(const char* reason) {
++	if (m_playroom_hud != nullptr && m_playroom_hud->reported_fallbacks < 8) {
++		++m_playroom_hud->reported_fallbacks;
++		std::fprintf(stderr, "[playroom-native-hud] flip=%" PRIu64 " guest HUD fallback: %s\n",
++		             m_context.FlipNumber(), reason);
++	}
++}
++
++vk::ImageView RenderExecutor::PreparePlayroomHud(CommandBuffer& buffer, const RenderColorInfo& target,
++	                                             const RenderState& rendering, uint32_t guest_read_bindings) {
++	auto& hud = *m_playroom_hud;
++	const auto source_ref = target.TableImage();
++	auto* source = source_ref.Get(m_context.GetTextureCache().m_slot_images);
++	const auto extent = target.Extent();
++	const vk::Extent3D source_extent {extent.width, extent.height, 1};
++	constexpr auto attachment = vk::ImageLayout::eColorAttachmentOptimal;
++	constexpr auto attachment_access = vk::AccessFlagBits2::eColorAttachmentRead |
++	                                   vk::AccessFlagBits2::eColorAttachmentWrite;
++	const auto guest_layout = guest_read_bindings ? vk::ImageLayout::eGeneral : attachment;
++	const auto guest_access = guest_read_bindings ? attachment_access | vk::AccessFlagBits2::eShaderRead :
++	                                                attachment_access;
++	if (source_ref != hud.observed_image || target.target_slot != 0 || target.guest_mip_level != 0 ||
++	    target.guest_array_layer != 0 || target.desc.view_info.format != playroom_color_format ||
++	    !IsPlayroomColor(source, source_extent, vk::ImageUsageFlagBits::eTransferSrc) ||
++	    source->IsCpuDirty() || source->IsBufferModified() || !source->backing.subresource_states.empty() ||
++	    source->backing.state.layout != guest_layout || source->backing.state.access_mask != guest_access ||
++	    rendering.width != extent.width || rendering.height != extent.height || rendering.num_layers != 1 ||
++	    rendering.num_color_attachments != 1 || rendering.color_attachments[0].image_layout != guest_layout) {
++		char reason[180];
++		std::snprintf(reason, sizeof(reason),
++		              "incompatible HUD attachment: guest reads=%u layout=%d access=%" PRIx64 " render=%d bound=%d",
++		              guest_read_bindings, source ? static_cast<int>(source->backing.state.layout) : -1,
++		              source ? static_cast<uint64_t>(source->backing.state.access_mask) : uint64_t{0},
++		              static_cast<int>(rendering.color_attachments[0].image_layout), source && source->binding.is_bound);
++		NotePlayroomHudFallback(reason);
++		return {};
++	}
++	const bool first_draw = hud.replayed_count == 0;
++	if (!first_draw && source->write_count != hud.source_writes + 1 + guest_read_bindings) {
++		char reason[140];
++		std::snprintf(reason, sizeof(reason),
++		              "unexpected guest HUD attachment writes: before=%" PRIu64 " now=%" PRIu64 " guest reads=%u",
++		              hud.source_writes, source->write_count, guest_read_bindings);
++		NotePlayroomHudFallback(reason);
++		return {};
++	}
++	auto& graphics = m_context.GetGraphics();
++	if (!hud.output.view && !hud.allocation_failed) {
++		constexpr auto format_features = vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst |
++		                                 vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
++		                                 vk::FormatFeatureFlagBits::eColorAttachmentBlend;
++		const auto properties = graphics.GetFormatProperties(playroom_color_format);
++		const auto usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eColorAttachment |
++		                   vk::ImageUsageFlagBits::eSampled;
++		if ((properties.optimalTilingFeatures & format_features) != format_features ||
++		    !hud.output.Create(graphics, hud.output_extent, usage)) {
++			hud.allocation_failed = true;
++			NotePlayroomHudFallback("could not allocate the native HUD attachment");
++		}
++	}
++	if (!hud.output.view) return {};
++
++	buffer.EndRendering();
++	const auto commands = buffer.Handle();
++	if (first_draw) {
++		constexpr auto read = vk::ImageLayout::eTransferSrcOptimal;
++		constexpr auto write = vk::ImageLayout::eTransferDstOptimal;
++		source->Transit(read, vk::AccessFlagBits2::eTransferRead, {}, commands);
++		hud.output.Transit(commands, write, vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
++		constexpr vk::ImageSubresourceLayers color {playroom_color_aspect, 0, 0, 1};
++		const vk::ImageBlit backdrop {
++		    .srcSubresource = color,
++		    .srcOffsets = std::array<vk::Offset3D, 2> {vk::Offset3D {}, {static_cast<int32_t>(extent.width),
++		                                                               static_cast<int32_t>(extent.height), 1}},
++		    .dstSubresource = color,
++		    .dstOffsets = std::array<vk::Offset3D, 2> {vk::Offset3D {}, {static_cast<int32_t>(hud.output_extent.width),
++		                                                               static_cast<int32_t>(hud.output_extent.height), 1}}};
++		commands.blitImage(source->backing.image, read, hud.output.backing.image, write, 1, &backdrop,
++		                   vk::Filter::eLinear);
++		source->Transit(guest_layout, guest_access, {}, commands);
++	}
++	hud.output.Transit(commands, attachment, vk::PipelineStageFlagBits2::eColorAttachmentOutput, attachment_access);
++	hud.source = source_ref;
++	hud.source_backing = source->backing.image;
++	hud.source_flip = m_context.FlipNumber();
++	hud.source_writes = source->write_count;
++	hud.source_sequence = source->gpu_write_sequence;
++	++hud.replayed_count;
++	if (first_draw && (hud.reported_preparations < 4 ||
++	                   (hud.reported_preparations == 4 && hud.source_flip >= 900))) {
++		++hud.reported_preparations;
++		std::fprintf(stderr, "[playroom-native-hud] flip=%" PRIu64 " HUD replay %ux%u to %ux%u\n",
++		             hud.source_flip, extent.width, extent.height, hud.output_extent.width, hud.output_extent.height);
++	}
++	return hud.output.view;
++}
++
++void RenderExecutor::PlayroomHudFeedbackBarrier(CommandBuffer& buffer, bool before_replay) {
++	constexpr auto output = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
++	constexpr auto shader = vk::PipelineStageFlagBits2::eAllGraphics;
++	constexpr auto writes = vk::AccessFlagBits2::eColorAttachmentWrite;
++	constexpr auto reads = vk::AccessFlagBits2::eShaderSampledRead;
++	const vk::ImageMemoryBarrier2 barrier {
++	    .srcStageMask = before_replay ? output : shader,
++	    .srcAccessMask = before_replay ? writes : reads,
++	    .dstStageMask = before_replay ? shader : output,
++	    .dstAccessMask = before_replay ? reads : writes,
++	    .oldLayout = vk::ImageLayout::eGeneral,
++	    .newLayout = vk::ImageLayout::eGeneral,
++	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++	    .image = m_playroom_hud->source_backing,
++	    .subresourceRange = playroom_color_range};
++	buffer.Handle().pipelineBarrier2(
++	    vk::DependencyInfo {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
++}
++
++vk::ImageView RenderExecutor::SelectPlayroomHud(CommandBuffer& buffer, const TextureBinding& binding,
++	                                            vk::Extent2D output, uint64_t flip) {
++	const auto& view = binding.desc.view_info;
++	const auto& extent = binding.desc.info.extent;
++	const auto* profile = FindPlayroomProfile(extent);
++	if (profile == nullptr || output != vk::Extent2D {profile->output.width, profile->output.height}) return {};
++	const vk::ComponentMapping component_order {vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eG,
++	                                            vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eA};
++	if (binding.desc.type != TextureCache::BindingType::Texture || !binding.image_view ||
++	    view.type != vk::ImageViewType::e2D || view.format != playroom_color_format ||
++	    view.base_level != 0 || view.level_count != 1 || view.base_layer != 0 || view.layer_count != 1 ||
++	    (view.mapping != vk::ComponentMapping {} && view.mapping != component_order)) {
++		return {};
++	}
++	const auto ref = binding.TableImage();
++	const auto* image = ref.Get(m_context.GetTextureCache().m_slot_images);
++	if (!IsPlayroomColor(image, extent, vk::ImageUsageFlagBits::eSampled) ||
++	    image->info.data.address != binding.desc.info.data.address) return {};
++	if (m_playroom_hud == nullptr) m_playroom_hud = new PlayroomHud;
++	auto& hud = *m_playroom_hud;
++	if (hud.output.view && hud.output_extent != profile->output) return {};
++	hud.output_extent = profile->output;
++	hud.observed_image = ref;
++	hud.observed_address = image->info.data.address;
++	if (hud.replayed_count == 0 || hud.source_flip != flip || hud.source != ref) return {};
++	if (hud.draw_count != hud.replayed_count || hud.source_backing != image->backing.image ||
++	    hud.source_writes != image->write_count || hud.source_sequence != image->gpu_write_sequence ||
++	    image->IsCpuDirty() || image->IsBufferModified()) {
++		NotePlayroomHudFallback("guest HUD changed after replay");
++		return {};
++	}
++	if (hud.replayed_count > 1 && hud.replayed_count > hud.reported_draw_count) {
++		hud.reported_draw_count = hud.replayed_count;
++		std::fprintf(stderr, "[playroom-native-hud] flip=%" PRIu64 " selected %u replayed HUD draws\n",
++		             flip, hud.replayed_count);
++	}
++	constexpr auto read = vk::ImageLayout::eShaderReadOnlyOptimal;
++	if (hud.output.backing.state.layout != read) {
++		buffer.EndRendering();
++		hud.output.Transit(buffer.Handle(), read, vk::PipelineStageFlagBits2::eFragmentShader,
++		                   vk::AccessFlagBits2::eShaderSampledRead);
++	}
++	return hud.output.view;
++}
++
++bool RenderExecutor::PlayroomCompositeEnabled() {
++	return Dlss::ReadyForPlayroom();
++}
++
++bool RenderExecutor::PlayroomDlssPending() const {
++	return PlayroomCompositeEnabled() &&
++	       (m_playroom_dlss == nullptr || !m_playroom_dlss->failed.load(std::memory_order_relaxed));
++}
++
++void RenderExecutor::EvaluatePlayroomDlss(CommandBuffer& buffer, const TextureBinding& color,
++                                             const TextureBinding& motion, TableImageRef depth,
++                                             uint64_t depth_address, const RenderColorInfo& taa_target,
++                                             float jitter_x, float jitter_y, uint64_t flip) {
++	if (!std::isfinite(jitter_x) || !std::isfinite(jitter_y) ||
++	    std::abs(jitter_x) > 1.5f || std::abs(jitter_y) > 1.5f) {
++		return;
++	}
++	auto& cache = m_context.GetTextureCache();
++	auto* color_image = color.TableImage().Get(cache.m_slot_images);
++	auto* motion_image = motion.TableImage().Get(cache.m_slot_images);
++	auto* depth_image = depth.Get(cache.m_slot_images);
++	if (color_image == nullptr) return;
++	const auto input_extent = color_image->backing.extent;
++	const auto* profile = FindPlayroomProfile(input_extent);
++	if (profile == nullptr) return;
++	const auto usable = [&](const Image* image, vk::Format format, uint64_t address) {
++		return image != nullptr && image->registered && !image->binding.needs_rebind &&
++		       image->info.data.address == address && !image->depth_id &&
++		       image->backing.image != nullptr && image->backing.format == format &&
++		       image->backing.extent == input_extent && image->backing.samples == 1 &&
++		       image->backing.layers == 1 && image->backing.mip_levels == 1 &&
++		       (image->backing.usage & vk::ImageUsageFlagBits::eSampled);
++	};
++	if (!usable(color_image, vk::Format::eR16G16B16A16Sfloat, color.desc.info.data.address) ||
++	    !usable(motion_image, vk::Format::eR16G16Sfloat, motion.desc.info.data.address) ||
++	    !usable(depth_image, vk::Format::eD32SfloatS8Uint, depth_address)) {
++		return;
++	}
++	if (m_playroom_dlss == nullptr) {
++		m_playroom_dlss = new PlayroomDlss {.profile = profile};
++	}
++	auto& shadow = *m_playroom_dlss;
++	if (!PlayroomDlssPending() || shadow.profile != profile ||
++	    (shadow.scheduled != 0 && shadow.last_flip == flip)) {
++		return;
++	}
++	const auto fail = [](PlayroomDlss& state, const char* reason) {
++		state.failed.store(true, std::memory_order_relaxed);
++		std::fprintf(stderr, "[playroom-dlss] %s. Stock output remains in use.\n", reason);
++	};
++	Pssr::Request request {};
++	request.width = input_extent.width;
++	request.height = input_extent.height;
++	request.jitter[0] = jitter_x;
++	request.jitter[1] = jitter_y;
++	request.motion_scale[0] = -static_cast<float>(request.width);
++	request.motion_scale[1] = -static_cast<float>(request.height);
++	request.pre_exposure = 1.0f;
++	request.flags = Pssr::kAutoExposure;
++	if (!shadow.creation) {
++		shadow.creation = SelectPlayroomCreation(request, *profile);
++		if (!shadow.creation) {
++			std::fprintf(stderr, "[playroom-dlss] source extent %ux%u\n", request.width, request.height);
++			fail(shadow, "NGX rejected the Playroom Super Resolution dimensions");
++			return;
++		}
++	}
++	const vk::Extent3D output_extent {shadow.creation->output_width, shadow.creation->output_height, 1};
++	auto& graphics = m_context.GetGraphics();
++	if (shadow.output.backing.image == nullptr &&
++	    !shadow.output.Create(graphics, output_extent,
++	                          vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled)) {
++		fail(shadow, "could not create the NGX output image");
++		return;
++	}
++
++	Image* snapshot_source = nullptr;
++	if (PlayroomCompositeEnabled() && !shadow.composition.unavailable) {
++		auto* target = taa_target.TableImage().Get(cache.m_slot_images);
++		if (taa_target.target_slot == 0 && taa_target.guest_mip_level == 0 &&
++		    taa_target.guest_array_layer == 0 &&
++		    IsPlayroomColor(target, input_extent, vk::ImageUsageFlagBits::eTransferSrc)) {
++			auto& composition = shadow.composition;
++			if (composition.pipeline || composition.Create(graphics, input_extent, profile->output)) {
++				snapshot_source = target;
++			} else {
++				composition.unavailable = true;
++				std::fprintf(stderr, "[playroom-dlss-composite] cannot create composition resources; using stock scene\n");
++			}
++		}
++	}
++
++	const auto view_of = [](Image& image, vk::ImageAspectFlagBits aspect) {
++		return image.FindView(ImageViewInfo {.format = image.backing.format, .aspect = aspect});
++	};
++	const auto resource = [](const VulkanImage& image, vk::ImageView view,
++	                         vk::ImageAspectFlagBits aspect, bool writable = false) {
++		return Dlss::Resource {
++		    .view = static_cast<VkImageView>(view),
++		    .image = static_cast<VkImage>(image.image),
++		    .range = {static_cast<VkImageAspectFlags>(aspect), 0, 1, 0, 1},
++		    .format = static_cast<VkFormat>(image.format),
++		    .width = image.extent.width,
++		    .height = image.extent.height,
++		    .read_write = static_cast<uint8_t>(writable)};
++	};
++	constexpr auto color_aspect = vk::ImageAspectFlagBits::eColor;
++	constexpr auto depth_aspect = vk::ImageAspectFlagBits::eDepth;
++	Dlss::Inputs inputs {
++	    resource(color_image->backing, view_of(*color_image, color_aspect), color_aspect),
++	    resource(depth_image->backing, view_of(*depth_image, depth_aspect), depth_aspect),
++	    resource(motion_image->backing, view_of(*motion_image, color_aspect), color_aspect),
++	    nullptr, resource(shadow.output.backing, shadow.output.view, color_aspect, true)};
++	const bool reset = shadow.scheduled == 0 || flip != shadow.last_flip + 1;
++	shadow.last_flip = flip;
++	++shadow.scheduled;
++
++	buffer.EndRendering();
++	const auto command = buffer.Handle();
++	if (snapshot_source != nullptr) {
++		auto& snapshot = shadow.composition.snapshot;
++		snapshot_source->Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
++		                         {}, command);
++		snapshot.Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy,
++		                 vk::AccessFlagBits2::eTransferWrite);
++		const vk::ImageCopy region {
++		    .srcSubresource = {color_aspect, 0, 0, 1},
++		    .dstSubresource = {color_aspect, 0, 0, 1},
++		    .extent = input_extent};
++		command.copyImage(snapshot_source->backing.image, vk::ImageLayout::eTransferSrcOptimal,
++		                  snapshot.backing.image, vk::ImageLayout::eTransferDstOptimal, 1, &region);
++		snapshot.Transit(command, vk::ImageLayout::eShaderReadOnlyOptimal,
++		                 vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
++		shadow.snapshot_flip = flip;
++	}
++	for (auto* input: {color_image, depth_image, motion_image}) {
++		input->Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, {}, command);
++	}
++	shadow.output.Transit(command, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
++	                      vk::AccessFlagBits2::eMemoryWrite);
++
++	command.Custom([state = &shadow, request, inputs, reset, fail, flip](vk::CommandBuffer vk_command) {
++		std::lock_guard lock(g_upscaler_mutex);
++		if (state->failed.load(std::memory_order_relaxed)) return;
++		if (state->feature == nullptr) {
++			const auto& creation = *state->creation;
++			state->feature = Dlss::CreateFeature(vk_command, creation);
++			if (state->feature == nullptr) {
++				fail(*state, "NGX could not create Super Resolution");
++				return;
++			}
++			std::fprintf(stderr, "[playroom-dlss] created %ux%u to %ux%u NGX mode %d\n",
++			             request.width, request.height, inputs.output.width, inputs.output.height, creation.mode);
++		}
++		MemoryBarrier(vk_command);
++		auto replayed = inputs;
++		const bool success = Dlss::Evaluate(vk_command, state->feature, request, replayed, reset);
++		MemoryBarrier(vk_command);
++		if (!success) {
++			fail(*state, "NGX evaluation failed");
++			return;
++		}
++		state->successful_flip = flip;
++		if (!state->evaluated) {
++			state->evaluated = true;
++			std::fprintf(stderr, "[playroom-dlss] Super Resolution evaluation succeeded\n");
++		}
++	});
++}
++
++vk::ImageView RenderExecutor::ComposePlayroomScene(CommandBuffer& buffer, const TextureBinding& scene,
++                                                   vk::Extent2D output, uint64_t flip) {
++	auto* state = m_playroom_dlss;
++	if (state == nullptr || state->snapshot_flip != flip || state->last_flip != flip ||
++	    output != vk::Extent2D {state->profile->output.width, state->profile->output.height}) {
++		return nullptr;
++	}
++	const auto& view = scene.desc.view_info;
++	auto* source = scene.TableImage().Get(m_context.GetTextureCache().m_slot_images);
++	if (scene.desc.type != TextureCache::BindingType::Texture ||
++	    !IsPlayroomColor(source, state->profile->input, vk::ImageUsageFlagBits::eSampled) ||
++	    source->binding.is_target ||
++	    view.type != vk::ImageViewType::e2D || view.base_level != 0 || view.level_count != 1 ||
++	    view.base_layer != 0 || view.layer_count != 1 || scene.image_view == nullptr) {
++		return nullptr;
++	}
++
++	auto& composition = state->composition;
++	buffer.EndRendering();
++	const auto command = buffer.Handle();
++	constexpr auto read = vk::ImageLayout::eShaderReadOnlyOptimal;
++	constexpr auto compute = vk::PipelineStageFlagBits2::eComputeShader;
++	source->Transit(read, vk::AccessFlagBits2::eShaderRead, {}, command);
++	state->output.Transit(command, read, compute, vk::AccessFlagBits2::eShaderRead);
++	composition.output.Transit(command, vk::ImageLayout::eGeneral, compute,
++	                           vk::AccessFlagBits2::eShaderWrite);
++	command.Custom([state, late = scene.image_view, flip](vk::CommandBuffer vk_command) {
++		const uint32_t temporal = state->successful_flip == flip;
++		state->composition.Record(vk_command, state->output.view, late, temporal);
++	});
++	composition.output.Transit(command, read, vk::PipelineStageFlagBits2::eFragmentShader,
++	                           vk::AccessFlagBits2::eShaderRead);
++	return composition.output.view;
++}
++
++
++#endif
++
+ RenderExecutor::~RenderExecutor() {
+ 	for (const auto& context: m_upscaler_contexts) {
+ 		ReleaseUpscalerFeature(context.feature);
+ 	}
+ 	const auto device = m_context.GetGraphics().device;
++#if defined(ANYPS5_KYTY)
++	if (m_playroom_hud != nullptr) {
++		m_playroom_hud->output.Destroy(m_context.GetGraphics());
++		delete m_playroom_hud;
++	}
++	if (m_playroom_dlss != nullptr) {
++		std::lock_guard lock(g_upscaler_mutex);
++		if (m_playroom_dlss->feature != nullptr) Dlss::ReleaseFeature(m_playroom_dlss->feature);
++		m_playroom_dlss->composition.Destroy(m_context.GetGraphics());
++		m_playroom_dlss->output.Destroy(m_context.GetGraphics());
++		delete m_playroom_dlss;
++	}
++#endif
+ 	device.destroyPipeline(m_pssr_pipeline, nullptr);
+ 	device.destroyPipelineLayout(m_pssr_pipeline_layout, nullptr);
+ 	device.destroyDescriptorSetLayout(m_pssr_descriptor_layout, nullptr);
+diff --git a/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp b/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
+index 0529168e26..fc3f330aa1 100644
+--- a/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
+@@ -5,6 +5,7 @@
+ #include "graphics/guest_gpu/pssr.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/shader/shaderBindings.h"
++#include "loader/systemContent.h"
+ 
+ #include <SDL3/SDL_loadso.h>
+ #include <algorithm>
+@@ -12,6 +13,7 @@
+ #include <span>
+ #include <string>
+ #include <string_view>
++#include <system_error>
+ 
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ #include <windows.h>
+@@ -31,14 +33,17 @@ constexpr int DLAA = 5;
+ 
+ constexpr int IS_HDR         = 1 << 0;
+ constexpr int MV_LOW_RES     = 1 << 1;
++constexpr int MV_JITTERED    = 1 << 2;
+ constexpr int DEPTH_INVERTED = 1 << 3;
+ constexpr int AUTO_EXPOSURE  = 1 << 6;
+ 
++using NgxLogCallback = void (*)(const char*, int, int);
++
+ struct FeatureCommonInfo {
+ 	const wchar_t* const* paths;
+ 	uint32_t              path_count;
+ 	void*                 internal;
+-	void*                 log_callback;
++	NgxLogCallback        log_callback;
+ 	int32_t               log_level;
+ 	uint8_t               log_callback_only;
+ };
+@@ -64,13 +69,20 @@ Api               g_api {};
+ VkDevice          g_device       = nullptr;
+ Parameter*        g_capabilities = nullptr;
+ Parameter*        g_parameters   = nullptr;
++bool              g_playroom     = false;
++bool              g_pssr         = false;
+ 
+ bool Succeeded(Result result) {
+ 	return (static_cast<uint32_t>(result) & 0xfff00000u) != 0xbad00000u;
+ }
+ 
+ void Warn(std::string_view text) {
+-	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS: {}; PSSR scales linearly.\n", text));
++	if (g_playroom) {
++		Log::WriteToConsoleAndLog(fmt::format("Playroom DLSS: {}. Stock Playroom rendering stays active.\n", text));
++	}
++	if (g_pssr) {
++		Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS: {}; PSSR scales linearly.\n", text));
++	}
+ }
+ 
+ void OpenCore() {
+@@ -108,16 +120,19 @@ bool Accepts(const Pssr::Request& request) {
+ 	return (request.flags & Pssr::kSpatialOnly) == 0 && !depth.IsNull() && !motion.IsNull();
+ }
+ 
+-bool Takes(const Creation& creation, const Pssr::Request& request, const Inputs& inputs) {
++bool Takes(const Creation& creation, const Pssr::Request& request, const Inputs& inputs,
++           bool motion_vectors_jittered) {
+ 	return creation.output_width == inputs.output.width &&
+ 	       creation.output_height == inputs.output.height &&
++	       creation.motion_vectors_jittered == motion_vectors_jittered &&
+ 	       creation.flags == (request.flags & FIXED_FLAGS) && request.width >= creation.min_width &&
+ 	       request.width <= creation.max_width && request.height >= creation.min_height &&
+ 	       request.height <= creation.max_height;
+ }
+ 
+ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& request,
+-                               const Inputs& inputs) {
++                               const Inputs& inputs, bool motion_vectors_jittered,
++                               std::optional<int32_t> required_mode) {
+ 	void* callback = nullptr;
+ 	if (!Succeeded(capabilities.Get("DLSSOptimalSettingsCallback", &callback)) ||
+ 	    callback == nullptr) {
+@@ -134,6 +149,7 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
+ 	uint32_t                best_distance = 0;
+ 	const uint32_t          flags         = request.flags & FIXED_FLAGS;
+ 	for (int mode = 0; mode <= DLAA; ++mode) {
++		if (required_mode && mode != *required_mode) continue;
+ 		capabilities.Set("Width", inputs.output.width);
+ 		capabilities.Set("Height", inputs.output.height);
+ 		capabilities.Set("PerfQualityValue", mode);
+@@ -150,7 +166,8 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
+ 		}
+ 		Creation creation {
+ 		    inputs.output.width, inputs.output.height, flags,         mode,
+-		    optimal_width,       optimal_height,       optimal_width, optimal_height};
++		    optimal_width,       optimal_height,       optimal_width, optimal_height,
++		    motion_vectors_jittered};
+ 		if (mode == DLAA) {
+ 			creation.min_width = creation.max_width = inputs.output.width;
+ 			creation.min_height = creation.max_height = inputs.output.height;
+@@ -162,7 +179,8 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
+ 		}
+ 		const auto distance =
+ 		    std::max(optimal_width, request.width) - std::min(optimal_width, request.width);
+-		if (Takes(creation, request, inputs) && (!best || distance < best_distance)) {
++		if (Takes(creation, request, inputs, motion_vectors_jittered) &&
++		    (!best || distance < best_distance)) {
+ 			best          = creation;
+ 			best_distance = distance;
+ 		}
+@@ -172,6 +190,9 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
+ 
+ void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset) {
+ 	int flags = IS_HDR | MV_LOW_RES;
++	if (creation.motion_vectors_jittered) {
++		flags |= MV_JITTERED;
++	}
+ 	if ((creation.flags & Pssr::kReverseDepth) != 0) {
+ 		flags |= DEPTH_INVERTED;
+ 	}
+@@ -218,7 +239,28 @@ void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs&
+ }
+ 
+ void Load() {
+-	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS) {
++	g_pssr = Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS;
++	if (Config::PlayroomDlssRequested()) {
++		g_playroom = true;
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++		std::string title, version;
++		if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &title) || title != "PPSA01325" ||
++		    !Loader::SystemContentParamSfoGetString("APP_VER", &version) || version != "01.905.000") {
++			Warn("requires PPSA01325 version 01.905.000");
++			g_playroom = false;
++		} else if (!Config::GetDlssFolder().empty()) {
++			std::error_code error;
++			if (!std::filesystem::is_regular_file(Config::GetDlssFolder() / "nvngx_dlss.dll", error)) {
++				Warn("KYTY_DLSS_FOLDER has no nvngx_dlss.dll");
++				g_playroom = false;
++			}
++		}
++#else
++		Warn("requires Windows");
++		g_playroom = false;
++#endif
++	}
++	if (!g_pssr && !g_playroom) {
+ 		return;
+ 	}
+ 	if (Config::GetDlssFolder().empty()) {
+@@ -248,17 +290,28 @@ void AppendExtensions(std::vector<const char*>&                   out,
+                       const std::vector<vk::ExtensionProperties>& available, bool device) {
+ 	std::array<uint32_t, 2>     counts {};
+ 	std::array<const char**, 2> names {};
+-	if (g_module == nullptr ||
+-	    !Succeeded(g_api.required_extensions(&counts[0], &names[0], &counts[1], &names[1]))) {
++	if (g_module == nullptr || (!g_playroom && !g_pssr)) {
++		return;
++	}
++	if (!Succeeded(g_api.required_extensions(&counts[0], &names[0], &counts[1], &names[1]))) {
++		DisableOptionalPlayroom("NGX could not report its Vulkan extensions");
+ 		return;
+ 	}
+-	for (const char* name: std::span(names[device], counts[device])) {
++	const auto required = std::span(names[device], counts[device]);
++	const auto supported = [&](const char* name) {
++		return std::ranges::any_of(available, [&](const auto& ext) {
++			return std::string_view(ext.extensionName.data()) == name;
++		});
++	};
++	if (g_playroom && !g_pssr) {
++		if (auto missing = std::ranges::find_if_not(required, supported); missing != required.end()) {
++			DisableOptionalPlayroom(fmt::format("missing required Vulkan extension {}", *missing));
++			return;
++		}
++	}
++	for (const char* name: required) {
+ 		const auto same = [&](std::string_view other) { return other == name; };
+-		if (std::ranges::any_of(available, same,
+-		                        [](const auto& properties) {
+-			                        return std::string_view(properties.extensionName.data());
+-		                        }) &&
+-		    std::ranges::none_of(out, same)) {
++		if (supported(name) && std::ranges::none_of(out, same)) {
+ 			out.push_back(name);
+ 		}
+ 	}
+@@ -266,7 +319,7 @@ void AppendExtensions(std::vector<const char*>&                   out,
+ 
+ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+           PFN_vkGetDeviceProcAddr get_device_proc_addr) {
+-	if (g_module == nullptr) {
++	if (g_module == nullptr || (!g_playroom && !g_pssr)) {
+ 		return;
+ 	}
+ 	static const std::wstring      path = Config::GetDlssFolder().wstring();
+@@ -286,7 +339,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
+ 	g_device      = static_cast<VkDevice>(graphics.device);
+ 	int available = 0;
+ 	int status    = 0;
+-	if (!Succeeded(g_api.capabilities(&g_capabilities)) ||
++	if (!Succeeded(g_api.capabilities(&g_capabilities)) || g_capabilities == nullptr ||
+ 	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
+ 		if (g_capabilities != nullptr) {
+ 			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
+@@ -296,12 +349,17 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
+ 		Shutdown();
+ 		return;
+ 	}
+-	if (!Succeeded(g_api.allocate(&g_parameters))) {
++	if (!Succeeded(g_api.allocate(&g_parameters)) || g_parameters == nullptr) {
+ 		Warn("NGX parameters could not be allocated");
+ 		Shutdown();
+ 		return;
+ 	}
+-	Log::WriteToConsoleAndLog(fmt::format("DLSS: upscaling PSSR with the model in {}\n", folder));
++	if (g_pssr) {
++		Log::WriteToConsoleAndLog(fmt::format("DLSS: upscaling PSSR with the model in {}\n", folder));
++	}
++	if (g_playroom) {
++		Log::WriteToConsoleAndLog(fmt::format("Playroom DLSS: Super Resolution is ready using {}\n", folder));
++	}
+ }
+ 
+ void Shutdown() {
+@@ -325,6 +383,23 @@ Parameter* Capabilities() {
+ 	return g_capabilities;
+ }
+ 
++bool ReadyForPlayroom() {
++	return g_playroom && g_capabilities != nullptr && g_parameters != nullptr;
++}
++
++bool ReadyForPssr() {
++	return g_pssr && g_capabilities != nullptr && g_parameters != nullptr;
++}
++
++bool DisableOptionalPlayroom(std::string_view reason) {
++	if (!g_playroom || g_pssr || g_module == nullptr) {
++		return false;
++	}
++	Warn(reason);
++	g_playroom = false;
++	return true;
++}
++
+ Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
+ 	SetCreation(*g_parameters, creation, Config::GetDlssPreset());
+ 	Feature* feature = nullptr;
+@@ -342,6 +417,16 @@ Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
+ bool Evaluate(vk::CommandBuffer command, const Feature* feature, const Pssr::Request& request,
+               Inputs& inputs, bool reset) {
+ 	SetEvaluation(*g_parameters, request, inputs, reset);
++	if (g_playroom && !g_pssr) {
++		g_parameters->Set("Sharpness", 0.0f);
++		g_parameters->Set("TonemapperType", 0u);
++		g_parameters->Set("FrameTimeDeltaInMsec", 1000.0f / Config::GetVblankFrequency());
++		g_parameters->Set("DLSS.Exposure.Scale", 1.0f);
++		g_parameters->Set("DLSS.Output.Subrect.Base.X", 0u);
++		g_parameters->Set("DLSS.Output.Subrect.Base.Y", 0u);
++		g_parameters->Set("DLSS.Indicator.Invert.X.Axis", 0);
++		g_parameters->Set("DLSS.Indicator.Invert.Y.Axis", 0);
++	}
+ 	if (const auto result =
+ 	        g_api.evaluate(static_cast<VkCommandBuffer>(command), feature, g_parameters, nullptr);
+ 	    !Succeeded(result)) {
+diff --git a/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h b/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h
+index 13eab09de8..2a3c427758 100644
+--- a/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h
++++ b/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h
+@@ -6,6 +6,7 @@
+ 
+ #include <cstdint>
+ #include <optional>
++#include <string_view>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -20,6 +21,24 @@ struct Feature;
+ 
+ class Parameter {
+ public:
++#if defined(_WIN32) && !defined(_MSC_VER)
++	virtual void Set(const char* name, void* value)                      = 0;
++	virtual void Set(const char* name, D3D12Resource* value)             = 0;
++	virtual void Set(const char* name, D3D11Resource* value)             = 0;
++	virtual void Set(const char* name, int value)                        = 0;
++	virtual void Set(const char* name, unsigned int value)               = 0;
++	virtual void Set(const char* name, double value)                     = 0;
++	virtual void Set(const char* name, float value)                      = 0;
++	virtual void Set(const char* name, unsigned long long value)         = 0;
++	virtual int  Get(const char* name, void** value) const               = 0;
++	virtual int  Get(const char* name, D3D12Resource** value) const      = 0;
++	virtual int  Get(const char* name, D3D11Resource** value) const      = 0;
++	virtual int  Get(const char* name, int* value) const                 = 0;
++	virtual int  Get(const char* name, unsigned int* value) const        = 0;
++	virtual int  Get(const char* name, double* value) const              = 0;
++	virtual int  Get(const char* name, float* value) const               = 0;
++	virtual int  Get(const char* name, unsigned long long* value) const  = 0;
++#else
+ 	virtual void Set(const char* name, unsigned long long value)        = 0;
+ 	virtual void Set(const char* name, float value)                     = 0;
+ 	virtual void Set(const char* name, double value)                    = 0;
+@@ -36,6 +55,7 @@ public:
+ 	virtual int  Get(const char* name, D3D11Resource** value) const     = 0;
+ 	virtual int  Get(const char* name, D3D12Resource** value) const     = 0;
+ 	virtual int  Get(const char* name, void** value) const              = 0;
++#endif
+ 	virtual void Reset()                                                = 0;
+ 
+ protected:
+@@ -70,17 +90,23 @@ struct Creation {
+ 	uint32_t min_height;
+ 	uint32_t max_width;
+ 	uint32_t max_height;
++	bool     motion_vectors_jittered = false;
+ 
+ 	bool operator==(const Creation&) const = default;
+ };
+ 
+ inline constexpr uint32_t FIXED_FLAGS = Pssr::kReverseDepth | Pssr::kAutoExposure;
++inline constexpr int32_t  MAX_PERFORMANCE = 0;
++inline constexpr int32_t  BALANCED = 1;
++inline constexpr int32_t  MAX_QUALITY = 2;
++inline constexpr int32_t  ULTRA_PERFORMANCE = 3;
+ 
+ [[nodiscard]] bool                    Accepts(const Pssr::Request& request);
+ [[nodiscard]] bool                    Takes(const Creation& creation, const Pssr::Request& request,
+-                                            const Inputs& inputs);
++                                            const Inputs& inputs, bool motion_vectors_jittered = false);
+ [[nodiscard]] std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& request,
+-                                             const Inputs& inputs);
++                                             const Inputs& inputs, bool motion_vectors_jittered = false,
++                                             std::optional<int32_t> required_mode = std::nullopt);
+ void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset);
+ void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs& inputs, bool reset);
+ 
+@@ -91,6 +117,9 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
+           PFN_vkGetDeviceProcAddr get_device_proc_addr);
+ void                     Shutdown();
+ [[nodiscard]] Parameter* Capabilities();
++[[nodiscard]] bool       ReadyForPlayroom();
++[[nodiscard]] bool       ReadyForPssr();
++bool DisableOptionalPlayroom(std::string_view reason);
+ 
+ [[nodiscard]] Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation);
+ [[nodiscard]] bool     Evaluate(vk::CommandBuffer command, const Feature* feature,
+diff --git a/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp b/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp
+index 9ff0cff4d1..46d1b67e4a 100644
+--- a/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp
+@@ -36,7 +36,7 @@ private:
+ }
+ 
+ bool Enabled() {
+-	return Dlss::Capabilities() != nullptr || Fsr::Enabled();
++	return Dlss::ReadyForPssr() || Fsr::Enabled();
+ }
+ 
+ std::optional<Dlss::Creation> Choose(const Pssr::Request& request, const Dlss::Inputs& inputs) {
+diff --git a/core/kyty/graphics/host_gpu/shaders/gpu_playroom_mix.comp b/core/kyty/graphics/host_gpu/shaders/gpu_playroom_mix.comp
+new file mode 100644
+index 0000000000..36bb52eda3
+--- /dev/null
++++ b/core/kyty/graphics/host_gpu/shaders/gpu_playroom_mix.comp
+@@ -0,0 +1,37 @@
++#version 450 core
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(binding = 0) uniform texture2D reconstructed_scene;
++layout(binding = 1) uniform texture2D late_scene;
++layout(binding = 2) uniform texture2D taa_snapshot;
++layout(binding = 3, rgba16f) writeonly uniform image2D destination;
++layout(push_constant) uniform Parameters {
++	uint temporal;
++} parameters;
++
++vec4 sample_linear(texture2D source, vec2 coordinate, ivec2 extent) {
++	ivec2 base = ivec2(floor(coordinate));
++	ivec2 last = extent - 1;
++	ivec2 lower = clamp(base, ivec2(0), last);
++	ivec2 upper = clamp(base + 1, ivec2(0), last);
++	vec2 weight = fract(coordinate);
++	vec4 top = mix(texelFetch(source, lower, 0), texelFetch(source, ivec2(upper.x, lower.y), 0), weight.x);
++	vec4 bottom = mix(texelFetch(source, ivec2(lower.x, upper.y), 0), texelFetch(source, upper, 0), weight.x);
++	return mix(top, bottom, weight.y);
++}
++
++void main() {
++	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++	ivec2 output_extent = imageSize(destination);
++	if (any(greaterThanEqual(pixel, output_extent))) return;
++	ivec2 input_extent = textureSize(late_scene, 0);
++	vec2 input_pixel = (vec2(pixel) + 0.5) * vec2(input_extent) / vec2(output_extent) - 0.5;
++	vec4 color = sample_linear(late_scene, input_pixel, input_extent);
++	if (parameters.temporal != 0) {
++		vec3 taa = sample_linear(taa_snapshot, input_pixel, input_extent).rgb;
++		vec3 reconstructed = texelFetch(reconstructed_scene, pixel, 0).rgb;
++		color.rgb = clamp(reconstructed + (color.rgb - taa), vec3(0.0), vec3(65504.0));
++	}
++	imageStore(destination, pixel, color);
++}
+diff --git a/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index a0ac4139e5..43e268d4d7 100644
+--- a/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -528,7 +528,6 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 		supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+ 	}
+ 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
+-	Dlss::AppendExtensions(device_extensions, available_extensions, true);
+ 	physical_device.getFeatures2(&supported2);
+ 	const bool barycentric_supported = barycentric.fragmentShaderBarycentric == VK_TRUE;
+ 	const bool ray_query_enabled =
+@@ -798,7 +797,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 			graphics.present_fences_enabled = true;
+ 		}
+ 	}
+-	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
++	const auto base_extension_count = static_cast<uint32_t>(device_extensions.size());
++	Dlss::AppendExtensions(device_extensions, available_extensions, true);
++	const auto extension_count = static_cast<uint32_t>(device_extensions.size());
+ 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = queue_create_count,
+ 	                                        .pQueueCreateInfos       = queue_create_infos.data(),
+ 	                                        .enabledExtensionCount   = extension_count,
+@@ -884,8 +885,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 		device_info.pNext = &presentation;
+ 	}
+ 	vk::Device device = nullptr;
+-	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
+-	                     "vkCreateDevice");
++	auto result = physical_device.createDevice(&create.get(), nullptr, &device);
++	if (result != vk::Result::eSuccess && extension_count != base_extension_count &&
++	    Dlss::DisableOptionalPlayroom(fmt::format("vkCreateDevice with NGX failed ({})", vk::to_string(result)))) {
++		create.get<vk::DeviceCreateInfo>().enabledExtensionCount = base_extension_count;
++		result = physical_device.createDevice(&create.get(), nullptr, &device);
++	}
++	RequireVulkanSuccess(result, "vkCreateDevice");
+ 	if (mesh_lds_padding) {
+ 		graphics.fn_get_shader_info =
+ 		    reinterpret_cast<PFN_vkGetShaderInfoAMD>(device.getProcAddr("vkGetShaderInfoAMD"));
+@@ -1112,7 +1118,6 @@ void WindowContext::CreateVulkan() {
+ #endif
+ 	VulkanGetExtensions(r);
+ 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
+-	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
+ 	VulkanCheckInstanceVersion();
+ 
+ 	const vk::ApplicationInfo app_info {.pApplicationName   = "Kyty",
+@@ -1163,12 +1168,21 @@ void WindowContext::CreateVulkan() {
+ 	}
+ #endif
+ 	inst_info.pApplicationInfo        = &app_info;
++	const auto base_extension_count = static_cast<uint32_t>(r.required_extensions.size());
++	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
+ 	inst_info.enabledExtensionCount   = static_cast<uint32_t>(r.required_extensions.size());
+ 	inst_info.ppEnabledExtensionNames = r.required_extensions.data();
+ 	inst_info.enabledLayerCount       = r.enable_validation_layers ? 1u : 0u;
+ 	inst_info.ppEnabledLayerNames     = &kValidationLayer;
+ 
+-	const vk::Result result = vk::createInstance(&inst_info, nullptr, &graphic_ctx.instance);
++	auto result = vk::createInstance(&inst_info, nullptr, &graphic_ctx.instance);
++	if (result != vk::Result::eSuccess && inst_info.enabledExtensionCount != base_extension_count &&
++	    Dlss::DisableOptionalPlayroom(fmt::format("vkCreateInstance with NGX failed ({})", vk::to_string(result)))) {
++		r.required_extensions.resize(base_extension_count);
++		inst_info.enabledExtensionCount = base_extension_count;
++		inst_info.ppEnabledExtensionNames = r.required_extensions.data();
++		result = vk::createInstance(&inst_info, nullptr, &graphic_ctx.instance);
++	}
+ 	switch (result) {
+ 		case vk::Result::eSuccess: break;
+ 		case vk::Result::eErrorIncompatibleDriver:
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp
+index c864c3b796..c4a4dffc14 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp
+@@ -171,6 +171,16 @@ Options OptionsFromEnvironment(std::string& applied) {
+         if (const char* value = Read(path.variable, applied)) options.*path.field = std::filesystem::path(value);
+     }
+     if (const char* value = Read("ANYPS5_GPU", applied)) options.gpu_name = value;
++    if (const char* value = Read("PLAYROOM_UPSCALE", applied); value && std::string_view(value) == "dlss") {
++        using Mode = Config::PlayroomDlssMode;
++        const char* requested = Read("PLAYROOM_DLSS_MODE", applied);
++        const std::string_view mode = requested ? requested : "quality";
++        if (mode == "quality") options.playroom_dlss_mode = Mode::Quality;
++        else if (mode == "balanced") options.playroom_dlss_mode = Mode::Balanced;
++        else if (mode == "performance") options.playroom_dlss_mode = Mode::Performance;
++        else if (mode == "ultra-performance") options.playroom_dlss_mode = Mode::UltraPerformance;
++        else std::fprintf(stderr, "Playroom DLSS: unknown mode %s; using the game's original rendering.\n", requested);
++    }
+     if (const char* value = Read("KYTY_DLSS_PRESET", applied); value != nullptr) {
+         const std::string_view text(value);
+         if (text.size() != 1 || text[0] < 'A' || text[0] > 'O') EXIT("KytyShim: KYTY_DLSS_PRESET=%s is not a letter from A to O\n", value);

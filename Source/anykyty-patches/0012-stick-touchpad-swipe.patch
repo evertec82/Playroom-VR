@@ -1,0 +1,29 @@
+diff --git a/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index fb4ba23..f08bab2 100644
+--- a/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -734,6 +734,24 @@ PadInputState PadInput::sampleController(int slot) const {
+             if (backButton == Pad::PadButton::TouchPad) touchpadButtonPressed = false;
+         }
+     }
++    // Changed by PlayroomNative (2026-12-01): ANYPS5_STICK_TOUCH=1 lets a controller without a touchpad (Xbox and most
++    // others) swipe one: with Back held, the left stick moves a finger from the middle of the touchpad towards its
++    // edge, so a flick of the stick is a swipe in that direction. Astro does not walk meanwhile. Back alone is still
++    // the touchpad button.
++    static const bool stickTouch = std::getenv("ANYPS5_STICK_TOUCH") != nullptr && std::string_view(std::getenv("ANYPS5_STICK_TOUCH")) == "1";
++    if (stickTouch && SDL_GameControllerGetNumTouchpads(controller) == 0 &&
++        SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_BACK) != 0 && (left[0] != 128 || left[1] != 128)) {
++        const auto deflection = [](std::uint8_t value) { return value < 128 ? (value - 128) / 128.0 : (value - 128) / 127.0; };
++        const double x = std::clamp(0.5 + deflection(left[0]) * 0.5, 0.0, 1.0);
++        const double y = std::clamp(0.5 + deflection(left[1]) * 0.5, 0.0, 1.0);
++        result.touch[0] = {true, static_cast<std::uint16_t>(x * (kTouchPadWidth - 1)), static_cast<std::uint16_t>(y * (kTouchPadHeight - 1)), 0};
++        result.sticks[0] = 128;
++        result.sticks[1] = 128;
++        const auto backDefault = hasPlayStationLayout ? Pad::PadButton::None : DefaultControllerButtons[SDL_CONTROLLER_BUTTON_BACK];
++        const auto backButton = appliedMapping->controllerButtons[SDL_CONTROLLER_BUTTON_BACK].value_or(backDefault);
++        if (backButton != Pad::PadButton::None) result.buttons &= ~static_cast<std::uint32_t>(backButton);
++        touchpadButtonPressed = false;
++    }
+     if (SDL_GameControllerGetNumTouchpads(controller) > 0) {
+         for (int finger = 0; finger < 2; ++finger) {
+             Uint8 down = 0;

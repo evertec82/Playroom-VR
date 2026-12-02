@@ -1,0 +1,145 @@
+diff --git a/core/libs/prx/libScePad/include/KeyboardMouse.hpp b/core/libs/prx/libScePad/include/KeyboardMouse.hpp
+index 369d38d..ff8b07b 100644
+--- a/core/libs/prx/libScePad/include/KeyboardMouse.hpp
++++ b/core/libs/prx/libScePad/include/KeyboardMouse.hpp
+@@ -121,6 +121,11 @@ private:
+     int viewportHeight = 0;
+     std::optional<PadTouchPoint> mouseTouch;
+     std::optional<PadTouchPoint> touchAt(int x, int y) const;
++    // Changed by PlayroomNative (2026-11-30): touchpad swipes with the mouse captured (ANYPS5_MOUSE_TOUCH_KEY).
++    bool touchKeyHeld = false;
++    double touchKeyX = 0.0;
++    double touchKeyY = 0.0;
++    bool touchKeyEvent(const SDL_Event& event);
+     std::uint32_t padButtons = 0;
+ };
+ 
+diff --git a/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp b/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+index 4556f8d..741f325 100644
+--- a/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
++++ b/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+@@ -2,10 +2,46 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <string>
+ #include <utility>
+ 
+ namespace {
+ 
++// Changed by PlayroomNative (2026-11-30): ANYPS5_MOUSE_GYRO_SCALE multiplies the mouse gyro (default 1, 0.05 to 5);
++// ANYPS5_MOUSE_TOUCH_KEY names a key ("Left Alt", any SDL scancode name) or "Mouse X1" / "Mouse X2" that, held while
++// the mouse is captured, puts a finger on the touchpad's centre and moves it with the mouse instead of the camera,
++// ANYPS5_MOUSE_TOUCH_SPEED touchpad units per mouse count (default 2).
++double envNumber(const char* name, double fallback, double low, double high) {
++    const char* value = std::getenv(name);
++    const double parsed = value != nullptr ? std::atof(value) : 0.0;
++    return parsed > 0.0 ? std::clamp(parsed, low, high) : fallback;
++}
++
++double mouseGyroScale() {
++    static const double scale = envNumber("ANYPS5_MOUSE_GYRO_SCALE", 1.0, 0.05, 5.0);
++    return scale;
++}
++
++struct TouchKey {
++    SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
++    Uint8 mouseButton = 0;
++};
++
++const TouchKey& mouseTouchKey() {
++    static const TouchKey key = [] {
++        TouchKey result;
++        const char* value = std::getenv("ANYPS5_MOUSE_TOUCH_KEY");
++        if (value == nullptr || *value == '\0') return result;
++        const std::string name(value);
++        if (name == "Mouse X1") result.mouseButton = SDL_BUTTON_X1;
++        else if (name == "Mouse X2") result.mouseButton = SDL_BUTTON_X2;
++        else result.key = SDL_GetScancodeFromName(value);
++        return result;
++    }();
++    return key;
++}
++
+ bool slew(double& value, double target, double travel) {
+     const double before = value;
+     value = target > before ? std::min(target, before + travel) : std::max(target, before - travel);
+@@ -230,7 +266,8 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
+ }
+ 
+ void Pad::KeyboardMouse::SetMouseMode(bool enabled) {
+-    if (enabled) mouseTouch.reset();
++    if (enabled || touchKeyHeld) mouseTouch.reset();
++    touchKeyHeld = false;
+     mouseMode = enabled;
+     mouse.Reset();
+ }
+@@ -275,16 +312,48 @@ std::optional<PadTouchPoint> Pad::KeyboardMouse::touchAt(int x, int y) const {
+     return PadTouchPoint{true, static_cast<std::uint16_t>(padX), static_cast<std::uint16_t>(padY), 0};
+ }
+ 
++bool Pad::KeyboardMouse::touchKeyEvent(const SDL_Event& event) {
++    const auto& key = mouseTouchKey();
++    const bool keyboard = event.type == SDL_KEYDOWN || event.type == SDL_KEYUP;
++    const bool matches = keyboard ? key.key != SDL_SCANCODE_UNKNOWN && event.key.keysym.scancode == key.key
++                                  : key.mouseButton != 0 && event.button.button == key.mouseButton;
++    if (!matches) return false;
++    const bool down = event.type == SDL_KEYDOWN || event.type == SDL_MOUSEBUTTONDOWN;
++    if (down && !mouseMode) return false;   // a free cursor keeps the key's own binding
++    if (down && !touchKeyHeld) {
++        touchKeyHeld = true;
++        touchKeyX = kTouchPadWidth / 2.0;
++        touchKeyY = kTouchPadHeight / 2.0;
++        mouseTouch = PadTouchPoint{true, static_cast<std::uint16_t>(touchKeyX), static_cast<std::uint16_t>(touchKeyY), 0};
++        mouse.Reset();
++        return true;
++    }
++    if (!down && touchKeyHeld) {
++        touchKeyHeld = false;
++        mouseTouch.reset();
++        return true;
++    }
++    return touchKeyHeld;
++}
++
+ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock::time_point now) {
+     InputRequests requests;
+     if (event.type == SDL_WINDOWEVENT) {
+         if (event.window.event != SDL_WINDOWEVENT_FOCUS_LOST && event.window.event != SDL_WINDOWEVENT_CLOSE) return requests;
+         Release();
+         mouseTouch.reset();
++        touchKeyHeld = false;
+         requests.releaseMouse = mouseMode;
+         return requests;
+     }
+     if (event.type == SDL_MOUSEMOTION) {
++        if (touchKeyHeld) {
++            static const double speed = envNumber("ANYPS5_MOUSE_TOUCH_SPEED", 2.0, 0.1, 20.0);
++            touchKeyX = std::clamp(touchKeyX + event.motion.xrel * speed, 0.0, static_cast<double>(kTouchPadWidth - 1));
++            touchKeyY = std::clamp(touchKeyY + event.motion.yrel * speed, 0.0, static_cast<double>(kTouchPadHeight - 1));
++            mouseTouch = PadTouchPoint{true, static_cast<std::uint16_t>(touchKeyX), static_cast<std::uint16_t>(touchKeyY), 0};
++            return requests;
++        }
+         if (mouseTouch) mouseTouch = touchAt(event.motion.x, event.motion.y);
+         if (mouseGyro && mouseMode) {
+             gyroCountsX += event.motion.xrel;
+@@ -317,6 +386,7 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
+     const bool mouseButton = event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP;
+     if (!keyboard && !mouseButton) return requests;
+     if (keyboard && event.key.repeat != 0) return requests;
++    if (touchKeyEvent(event)) return requests;
+     if (event.type == SDL_MOUSEBUTTONDOWN && titleReadsMouse && !mouseMode) return requests;
+     if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT) mouseTouch.reset();
+     if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && mouseTouchpad && !mouseMode) mouseTouch = touchAt(event.button.x, event.button.y);
+@@ -424,8 +494,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
+     }
+     if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
+         state.hasMotion = true;
+-        state.gyro[1] += static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
+-        state.gyro[2] += static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);
++        state.gyro[1] += static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount * mouseGyroScale());
++        state.gyro[2] += static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount * mouseGyroScale());
+     }
+     if (mouseTouch) {
+         if (!state.touch[0].active) state.touch[0] = *mouseTouch;

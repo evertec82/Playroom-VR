@@ -1,0 +1,35 @@
+# Publishes a release by itself once its package is built, when main holds its description:
+# Source/package/release-notes/<tag>.md (and <tag>.title). Without that file the release stays a draft, to be tested
+# and published by hand as usual. Runs from main, after "Release package" finishes, so it needs no computer of ours.
+name: Publish release
+
+on:
+  workflow_run:
+    workflows: ["Release package"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish the release if main has its description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          notes="Source/package/release-notes/$TAG.md"
+          if [ ! -f "$notes" ]; then
+            echo "No $notes on main: $TAG stays a draft." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          title="$TAG"
+          if [ -f "Source/package/release-notes/$TAG.title" ]; then title="$(head -n 1 "Source/package/release-notes/$TAG.title")"; fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file "$notes" --draft=false --prerelease=false --latest
+          echo "Published $TAG as the latest release." | tee -a "$GITHUB_STEP_SUMMARY"

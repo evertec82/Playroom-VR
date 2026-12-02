@@ -1,0 +1,237 @@
+diff --git a/core/libs/prx/libSceAgcDriver/CMakeLists.txt b/core/libs/prx/libSceAgcDriver/CMakeLists.txt
+index 096aa46..2ca0c00 100644
+--- a/core/libs/prx/libSceAgcDriver/CMakeLists.txt
++++ b/core/libs/prx/libSceAgcDriver/CMakeLists.txt
+@@ -39,7 +39,7 @@ target_include_directories(libSceAgcDriver PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_
+ if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+     target_link_libraries(libSceAgcDriver PRIVATE "$<TARGET_PROPERTY:Kyty::gpu,ANYPS5_KYTY_ZSTD_ARCHIVE>")
+ endif()
+-target_link_libraries(libSceAgcDriver PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> SDL2-static libc libkernel ${CMAKE_DL_LIBS})
++target_link_libraries(libSceAgcDriver PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> SDL2-static libc libkernel libSceNpTrophy2 ${CMAKE_DL_LIBS})
+ option(ANYPS5_STREAMLINE_PROBE "Build optional Playroom Frame Generation with Streamline 2.14.1" OFF)
+ if(ANYPS5_STREAMLINE_PROBE)
+     if(NOT WIN32 OR ANYPS5_KYTY_DLL)
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
+index 287e17f..05aaf37 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
+@@ -1,6 +1,7 @@
+ #include "prx/libSceAgcDriver/KytyShim/src/CompileNotice.hpp"
+ 
+ #include "graphics/presentation/precompileNotice.h"
++#include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -37,6 +38,8 @@ constexpr auto RateWindow = std::chrono::seconds(10);
+ constexpr auto EstimatePeriod = std::chrono::seconds(1);
+ constexpr auto EstimateSpan = std::chrono::seconds(2);
+ constexpr auto WaitingLinger = std::chrono::seconds(2);
++constexpr auto TrophyLinger = std::chrono::seconds(6);
++constexpr std::int32_t TrophyColumns = 40;
+ 
+ constexpr std::array<std::array<std::uint8_t, GlyphHeight>, 95> Glyphs{{
+     {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+@@ -152,10 +155,19 @@ struct Manifest {
+     Clock::time_point estimated;
+ };
+ 
++// Changed by PlayroomNative (2026-12-01): a trophy unlock shows "Trophy unlocked (<grade>)" and its name for six
++// seconds in the top right corner (ANYPS5_TROPHY_NOTICE=0 turns it off).
++struct Toast {
++    std::string heading;
++    std::string name;
++    Clock::time_point until;
++};
++
+ struct NoticeState {
+     std::mutex mutex;
+     std::optional<Notice> notice;
+     std::optional<Manifest> manifest;
++    std::optional<Toast> toast;
+     bool manifestHidden = false;
+ };
+ 
+@@ -167,7 +179,7 @@ NoticeState& State() {
+ std::atomic<std::uint64_t> visualRevision{0};
+ 
+ void PublishVisibility(const NoticeState& state) {
+-    const bool visible = state.notice.has_value() || state.manifest.has_value();
++    const bool visible = state.notice.has_value() || state.manifest.has_value() || state.toast.has_value();
+     const auto revision = visualRevision.load(std::memory_order_relaxed);
+     if (visible != ((revision & 1u) != 0)) visualRevision.store(revision + 1, std::memory_order_release);
+ }
+@@ -340,6 +352,87 @@ void LayOutScreen(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::i
+     }
+ }
+ 
++// The overlay font has the printable ASCII characters only: accented Latin letters lose their accents, typographic
++// quotes and dashes become plain ones, and a name with other letters (Cyrillic, Japanese...) is left out.
++std::string AsciiName(const std::string& utf8) {
++    static const std::pair<char32_t, const char*> folds[] = {
++        {U'à', "a"}, {U'á', "a"}, {U'â', "a"}, {U'ã', "a"}, {U'ä', "a"}, {U'å', "a"}, {U'æ', "ae"}, {U'ç', "c"}, {U'è', "e"}, {U'é', "e"},
++        {U'ê', "e"}, {U'ë', "e"}, {U'ì', "i"}, {U'í', "i"}, {U'î', "i"}, {U'ï', "i"}, {U'ñ', "n"}, {U'ò', "o"}, {U'ó', "o"}, {U'ô', "o"},
++        {U'õ', "o"}, {U'ö', "o"}, {U'ø', "o"}, {U'ù', "u"}, {U'ú', "u"}, {U'û', "u"}, {U'ü', "u"}, {U'ý', "y"}, {U'ÿ', "y"}, {U'ß', "ss"},
++        {U'À', "A"}, {U'Á', "A"}, {U'Â', "A"}, {U'Ã', "A"}, {U'Ä', "A"}, {U'Å', "A"}, {U'Æ', "AE"}, {U'Ç', "C"}, {U'È', "E"}, {U'É', "E"},
++        {U'Ê', "E"}, {U'Ë', "E"}, {U'Ì', "I"}, {U'Í', "I"}, {U'Î', "I"}, {U'Ï', "I"}, {U'Ñ', "N"}, {U'Ò', "O"}, {U'Ó', "O"}, {U'Ô', "O"},
++        {U'Õ', "O"}, {U'Ö', "O"}, {U'Ø', "O"}, {U'Ù', "U"}, {U'Ú', "U"}, {U'Û', "U"}, {U'Ü', "U"}, {U'œ', "oe"}, {U'Œ', "OE"}, {U'¡', "!"},
++        {U'¿', "?"}, {U'‘', "'"}, {U'’', "'"}, {U'“', "\""}, {U'”', "\""}, {U'«', "\""}, {U'»', "\""}, {U'–', "-"}, {U'—', "-"}, {U'…', "..."},
++        {U'\u00a0', " "}};
++    std::string out;
++    for (std::size_t index = 0; index < utf8.size();) {
++        const auto lead = static_cast<unsigned char>(utf8[index]);
++        const std::size_t length = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2 : (lead >> 4) == 0xE ? 3 : (lead >> 3) == 0x1E ? 4 : 0;
++        if (length == 0 || index + length > utf8.size()) return {};
++        char32_t code = length == 1 ? lead : lead & (0x7F >> length);
++        for (std::size_t next = 1; next < length; ++next) code = (code << 6) | (static_cast<unsigned char>(utf8[index + next]) & 0x3F);
++        index += length;
++        if (code >= 0x20 && code < 0x7F) {
++            out += static_cast<char>(code);
++            continue;
++        }
++        const auto* fold = std::find_if(std::begin(folds), std::end(folds), [code](const auto& entry) { return entry.first == code; });
++        if (fold == std::end(folds)) return {};
++        out += fold->second;
++    }
++    return out;
++}
++
++bool TrophyNoticeEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("ANYPS5_TROPHY_NOTICE");
++        return value == nullptr || std::string(value) != "0";
++    }();
++    return enabled;
++}
++
++void OnTrophyUnlock(void*, const NpTrophy2Unlock& unlock) {
++    if (!TrophyNoticeEnabled()) return;
++    char name[256] = {};
++    std::int32_t grade = 0;
++    NpTrophy2TrophyText_nid_no_patch(unlock.serviceLabel, unlock.trophyId, name, sizeof(name), &grade);
++    static constexpr const char* grades[] = {"", "Platinum", "Gold", "Silver", "Bronze"};
++    std::string heading = "Trophy unlocked";
++    if (grade >= 1 && grade <= 4) heading += std::string(" (") + grades[grade] + ")";
++    auto text = AsciiName(name);
++    if (static_cast<std::int32_t>(text.size()) > TrophyColumns) text = text.substr(0, static_cast<std::size_t>(TrophyColumns - 3)) + "...";
++    auto& state = State();
++    std::lock_guard lock(state.mutex);
++    state.toast = Toast{heading, text, Clock::now() + TrophyLinger};
++    PublishVisibility(state);
++}
++
++std::optional<Toast> TakeToast() {
++    auto& state = State();
++    std::lock_guard lock(state.mutex);
++    if (state.toast.has_value() && Clock::now() >= state.toast->until) {
++        state.toast.reset();
++        PublishVisibility(state);
++    }
++    return state.toast;
++}
++
++void LayOutToast(AgcDriver::OverlayLayout& layout, const Toast& toast, std::int32_t width, std::int32_t height) {
++    const auto lines = toast.name.empty() ? 1 : 2;
++    const auto contentWidth = TrophyColumns * Advance - 1;
++    const auto panelWidth = contentWidth + 2 * Padding;
++    const auto panelHeight = 2 * Padding + lines * GlyphHeight + (lines - 1) * (LinePitch - GlyphHeight);
++    auto scale = Scale(height, CompactLinesPerScale);
++    while (scale > 1 && ((panelWidth + 2 * Margin) * scale > width || (panelHeight + 2 * Margin) * scale > height)) --scale;
++    const auto left = width - (Margin + panelWidth) * scale;
++    const auto top = Margin * scale;
++    Rect(layout, left, top, panelWidth * scale, panelHeight * scale, AgcDriver::OverlayColor::Panel);
++    Rect(layout, left, top, scale, panelHeight * scale, AgcDriver::OverlayColor::Accent);
++    auto y = top + Padding * scale;
++    Text(layout, toast.heading, left + Padding * scale, y, scale, AgcDriver::OverlayColor::Accent);
++    if (!toast.name.empty()) Text(layout, toast.name, left + Padding * scale, y + LinePitch * scale, scale, AgcDriver::OverlayColor::Text);
++}
++
+ void LayOutCompact(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::int32_t width, std::int32_t height) {
+     std::vector<std::string> lines;
+     std::string first = "Compiling shaders";
+@@ -375,6 +468,9 @@ void LayOutCompact(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::
+ }
+ 
+ std::uint64_t Revision() noexcept {
++    // The trophy listener is registered on first use, from a presenting thread, not while the library loads.
++    static std::once_flag listening;
++    std::call_once(listening, [] { NpTrophy2AddUnlockListener_nid_no_patch(&OnTrophyUnlock, nullptr); });
+     return visualRevision.load(std::memory_order_acquire);
+ }
+ 
+@@ -390,14 +486,23 @@ bool InGameNoticeEnabled() {
+ 
+ bool LayOut(AgcDriver::OverlayLayout& layout, VkExtent2D extent, bool loading) {
+     if (extent.width == 0 || extent.height == 0) return false;
+-    const auto shot = Take();
+-    if (!shot.has_value()) return false;
+     const auto width = static_cast<std::int32_t>(extent.width);
+     const auto height = static_cast<std::int32_t>(extent.height);
+-    if (loading || shot->boot) LayOutScreen(layout, *shot, width, height);
+-    else if (InGameNoticeEnabled()) LayOutCompact(layout, *shot, width, height);
+-    else return false;
+-    return true;
++    bool drawn = false;
++    if (const auto shot = Take(); shot.has_value()) {
++        if (loading || shot->boot) {
++            LayOutScreen(layout, *shot, width, height);
++            drawn = true;
++        } else if (InGameNoticeEnabled()) {
++            LayOutCompact(layout, *shot, width, height);
++            drawn = true;
++        }
++    }
++    if (const auto toast = TakeToast(); toast.has_value() && !loading) {
++        LayOutToast(layout, *toast, width, height);
++        drawn = true;
++    }
++    return drawn;
+ }
+ 
+ }
+diff --git a/core/libs/prx/libSceNpTrophy2/include/TrophyStore.hpp b/core/libs/prx/libSceNpTrophy2/include/TrophyStore.hpp
+index e4101bc..7c73eec 100644
+--- a/core/libs/prx/libSceNpTrophy2/include/TrophyStore.hpp
++++ b/core/libs/prx/libSceNpTrophy2/include/TrophyStore.hpp
+@@ -104,6 +104,9 @@ extern "C" {
+ bool NpTrophy2RecordUnlock_nid_no_patch(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t trophyId);
+ std::uint64_t NpTrophy2AddUnlockListener_nid_no_patch(NpTrophy2UnlockListener listener, void* context);
+ void NpTrophy2RemoveUnlockListener_nid_no_patch(std::uint64_t id);
++// Changed by PlayroomNative (2026-12-01): the name (in the game's language, cut to nameSize - 1 bytes, UTF-8) and the
++// grade (1 platinum, 2 gold, 3 silver, 4 bronze) of a trophy of the title's package; false when it has no such trophy.
++bool NpTrophy2TrophyText_nid_no_patch(std::uint32_t serviceLabel, std::int32_t trophyId, char* name, std::size_t nameSize, std::int32_t* grade);
+ void NpTrophy2ApplyEvent_nid_no_patch(std::int32_t userId, std::uint32_t serviceLabel, const NpTrophy2Event& event);
+ 
+ }
+diff --git a/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp b/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
+index 43075b3..e5bdc9b 100644
+--- a/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
++++ b/core/libs/prx/libSceNpTrophy2/src/TrophyStore.cpp
+@@ -45,6 +45,10 @@ std::map<TKey, std::uint64_t> readRecord(const std::filesystem::path& path, cons
+     std::size_t number = 0;
+     while (std::getline(file, line)) {
+         ++number;
++        // Changed by PlayroomNative (2026-12-01): a record saved by a Windows editor has CRLF line ends, and one with a
++        // blank line at its end used to stop the game at the next unlock; both are read now.
++        if (!line.empty() && line.back() == '\r') line.pop_back();
++        if (line.empty()) continue;
+         const auto space = line.find(' ');
+         TKey key{};
+         std::uint64_t value = 0;
+@@ -269,6 +273,16 @@ extern "C" std::uint64_t NpTrophy2AddUnlockListener_nid_no_patch(NpTrophy2Unlock
+     return id;
+ }
+ 
++extern "C" bool NpTrophy2TrophyText_nid_no_patch(std::uint32_t serviceLabel, std::int32_t trophyId, char* name, std::size_t nameSize, std::int32_t* grade) {
++    const auto* package = NpTrophy2::Package(serviceLabel);
++    if (package == nullptr) return false;
++    const auto found = package->trophies.find(trophyId);
++    if (found == package->trophies.end()) return false;
++    if (name != nullptr && nameSize != 0) std::snprintf(name, nameSize, "%s", found->second.name.c_str());
++    if (grade != nullptr) *grade = found->second.grade;
++    return true;
++}
++
+ extern "C" void NpTrophy2RemoveUnlockListener_nid_no_patch(std::uint64_t id) {
+     auto& registry = NpTrophy2::listeners();
+     std::lock_guard dispatching(registry.dispatch);

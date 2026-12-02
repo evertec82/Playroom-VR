@@ -1,0 +1,201 @@
+diff --git a/core/libs/prx/libScePad/include/PadState.hpp b/core/libs/prx/libScePad/include/PadState.hpp
+index 94e19be..70e7527 100644
+--- a/core/libs/prx/libScePad/include/PadState.hpp
++++ b/core/libs/prx/libScePad/include/PadState.hpp
+@@ -99,6 +99,8 @@ extern "C" bool PadFetchOutputForPort_nid_postfix(int port, std::uint32_t* seenS
+ extern "C" void PadPublishTriggerStatus_nid_postfix(int port, std::uint8_t leftEffect, std::uint8_t leftStatus, std::uint8_t rightEffect, std::uint8_t rightStatus);
+ extern "C" void PadClearTriggerStatus_nid_postfix(int port);
+ extern "C" void PadGetTriggerEffectState_nid_postfix(int port, std::int32_t* states);
++// Changed by PlayroomNative (2026-12-01): ANYPS5_TRIGGER_STRENGTH, 0-100 (0: adaptive trigger effects off).
++extern "C" int PadTriggerStrengthPercent_nid_postfix();
+ extern "C" void PadSubmitAudioHaptics_nid_postfix(std::uint8_t large, std::uint8_t small);
+ extern "C" void PadQueueLegacyAudioHaptics_nid_postfix(int source, std::uint64_t begin, std::uint64_t end, std::uint8_t large, std::uint8_t small);
+ extern "C" void PadClearLegacyAudioHaptics_nid_postfix(int source);
+diff --git a/core/libs/prx/libScePad/include/PadTriggerEffect.hpp b/core/libs/prx/libScePad/include/PadTriggerEffect.hpp
+index 6c434b2..fc46c25 100644
+--- a/core/libs/prx/libScePad/include/PadTriggerEffect.hpp
++++ b/core/libs/prx/libScePad/include/PadTriggerEffect.hpp
+@@ -18,7 +18,8 @@ inline std::array<std::uint8_t, ReportSize> Build(const PadOutputState& state) {
+         if (!state.triggerTouched[trigger]) continue;
+         report[0] |= trigger == 0 ? 0x08 : 0x04;
+         std::uint8_t* destination = report.data() + (trigger == 0 ? LeftOffset : RightOffset);
+-        if (state.triggerDisabled) {
++        // Changed by PlayroomNative (2026-12-01): ANYPS5_TRIGGER_STRENGTH=0 sends every effect as off.
++        if (state.triggerDisabled || PadTriggerStrengthPercent_nid_postfix() == 0) {
+             destination[0] = 0x05;
+             continue;
+         }
+diff --git a/core/libs/prx/libScePad/src/PadState.cpp b/core/libs/prx/libScePad/src/PadState.cpp
+index 11d2a39..bc3facb 100644
+--- a/core/libs/prx/libScePad/src/PadState.cpp
++++ b/core/libs/prx/libScePad/src/PadState.cpp
+@@ -155,6 +155,39 @@ namespace {
+         return s == 0 ? 0 : static_cast<std::uint8_t>(std::min(255, 32 * std::min<int>(s, 8)));
+     }
+ 
++    // Changed by PlayroomNative (2026-12-01): ANYPS5_TRIGGER_STRENGTH (percent, 0-100, default 100) scales the adaptive
++    // trigger effects the title asks for, like the PS5's "Trigger Effect Intensity" setting (whose default is Medium,
++    // not the full strength the title sets). 0 turns the effects off; the trigger state then comes from the travel.
++    int TriggerStrengthPercent() {
++        static const int percent = [] {
++            const char* value = std::getenv("ANYPS5_TRIGGER_STRENGTH");
++            if (value == nullptr || *value == '\0') return 100;
++            char* end = nullptr;
++            const long parsed = std::strtol(value, &end, 10);
++            if (end == value || *end != '\0' || parsed < 0 || parsed > 100) {
++                std::fprintf(stderr, "ANYPS5_TRIGGER_STRENGTH must be 0 to 100, not '%s'; using 100\n", value);
++                return 100;
++            }
++            std::fprintf(stderr, "[pad] adaptive trigger strength %ld%%\n", parsed);
++            return static_cast<int>(parsed);
++        }();
++        return percent;
++    }
++
++    bool TriggerLog() {
++        static const bool enabled = [] {
++            const char* value = std::getenv("ANYPS5_TRIGGER_LOG");
++            return value != nullptr && std::strcmp(value, "1") == 0;
++        }();
++        return enabled;
++    }
++
++    // A strength or amplitude of 1-8 scaled by the percent; a scaled effect keeps at least 1 so it stays in place.
++    std::uint8_t ScaleLevel(std::uint8_t level, int percent) {
++        if (level == 0 || level > 8 || percent >= 100) return level;
++        return static_cast<std::uint8_t>(std::clamp<long>(std::lround(level * percent / 100.0), 1, 8));
++    }
++
+     std::int32_t triggerState(std::uint8_t effect, std::uint8_t status) {
+         switch (effect) {
+             case 1:
+@@ -552,7 +585,31 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command)
+     if (port < 0 || port >= PAD_MAX_CONTROLLERS || trigger < 0 || trigger > 1 || command == nullptr) return;
+     std::uint32_t mode = 0;
+     std::memcpy(&mode, command, 4);
+-    const std::uint8_t* p = command + 8;
++    std::uint8_t scaled[12] = {};
++    std::memcpy(scaled, command + 8, sizeof(scaled));
++    const int percent = TriggerStrengthPercent();
++    static std::uint8_t lastLogged[PAD_MAX_CONTROLLERS][2][16] = {};
++    // The title repeats the same effect every frame: log only a change.
++    if (TriggerLog() && (std::memcmp(lastLogged[port][trigger], command, 4) != 0 ||
++                         std::memcmp(lastLogged[port][trigger] + 4, scaled, 11) != 0)) {
++        std::memcpy(lastLogged[port][trigger], command, 4);
++        std::memcpy(lastLogged[port][trigger] + 4, scaled, 11);
++        std::fprintf(stderr, "[pad-trigger] port %d %s mode %u params %u %u %u %u %u %u %u %u %u %u %u (strength %d%%)\n", port,
++                     trigger == 0 ? "L2" : "R2", mode, scaled[0], scaled[1], scaled[2], scaled[3], scaled[4], scaled[5], scaled[6],
++                     scaled[7], scaled[8], scaled[9], scaled[10], percent);
++    }
++    if (percent > 0 && percent < 100) {
++        switch (mode) {
++            case 1: scaled[1] = ScaleLevel(scaled[1], percent); break;                        // feedback: strength
++            case 2: scaled[2] = ScaleLevel(scaled[2], percent); break;                        // weapon: strength
++            case 3: scaled[1] = ScaleLevel(scaled[1], percent); break;                        // vibration: amplitude
++            case 4: for (int i = 0; i < 10; ++i) scaled[i] = ScaleLevel(scaled[i], percent); break;
++            case 5: scaled[2] = ScaleLevel(scaled[2], percent); scaled[3] = ScaleLevel(scaled[3], percent); break;
++            case 6: for (int i = 1; i < 11; ++i) scaled[i] = ScaleLevel(scaled[i], percent); break;
++            default: break;
++        }
++    }
++    const std::uint8_t* p = scaled;
+     PadTriggerRequest req;
+     req.mode = mode;
+     req.effect[0] = 0x05;
+@@ -605,6 +662,7 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command)
+     }
+     req.valid = req.effect[0] != 0x05;
+     if (!req.valid) req.fallback = 0;
++    if (percent < 100) req.fallback = static_cast<std::uint8_t>(req.fallback * percent / 100);
+     std::lock_guard lock(stateMutex);
+     auto& output = slots[port].output;
+     output.trigger[trigger] = req;
+@@ -664,6 +722,9 @@ void Pad::SetMotionEnabled(int port, bool enabled) {
+     if (output.motionEnabled == enabled) return;
+     output.motionEnabled = enabled;
+     ++output.sequence;
++    // Changed by PlayroomNative (2026-12-01): when the title starts and stops reading the motion sensor, for an
++    // automatic tilt on pads without one.
++    std::fprintf(stderr, "[pad] port %d motion sensor %s by the game\n", port, enabled ? "on" : "off");
+ }
+ 
+ void Pad::SetMotionEnabled(bool enabled) {
+@@ -712,6 +773,24 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
+             if (pressed & 0x200u) slot.pressedAnalogR2 = input.analogButtonsR2;
+         }
+     }
++    if (TriggerLog()) {
++        // Changed by PlayroomNative (2026-12-01): with ANYPS5_TRIGGER_LOG=1, each L2 / R2 press is logged with the
++        // deepest travel it reached (255 = fully pressed) and how long it was held.
++        static std::uint8_t peak[PAD_MAX_CONTROLLERS][2] = {};
++        static std::uint64_t since[PAD_MAX_CONTROLLERS][2] = {};
++        const std::uint8_t travel[2] = {input.analogButtonsL2, input.analogButtonsR2};
++        for (int trigger = 0; trigger < 2; ++trigger) {
++            auto& top = peak[port][trigger];
++            if (travel[trigger] > 16) {
++                if (top == 0) since[port][trigger] = slot.timestamp;
++                top = std::max(top, travel[trigger]);
++            } else if (top != 0) {
++                std::fprintf(stderr, "[pad-trigger] port %d %s press peak %u held %llu ms\n", port, trigger == 0 ? "L2" : "R2", top,
++                             static_cast<unsigned long long>((slot.timestamp - since[port][trigger]) / 1000));
++                top = 0;
++            }
++        }
++    }
+     slot.state = input;
+     if (slot.queue.size() == kQueueCapacity) slot.queue.pop_front();
+     slot.queue.push_back({input, slot.timestamp});
+@@ -778,7 +857,21 @@ extern "C" void PadGetTriggerEffectState_nid_postfix(int port, std::int32_t* sta
+     if (states == nullptr || port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+     std::lock_guard lock(stateMutex);
+     auto& slot = slots[port];
+-    if (!slot.liveTriggerStatusValid) {
++    // Changed by PlayroomNative (2026-12-01): ANYPS5_TRIGGER_LOG=1 prints each change of the trigger states the title reads.
++    struct LogStates {
++        std::int32_t* states;
++        int port;
++        ~LogStates() {
++            static std::int32_t last[PAD_MAX_CONTROLLERS][2] = {};
++            if (!TriggerLog() || (last[port][0] == states[0] && last[port][1] == states[1])) return;
++            last[port][0] = states[0];
++            last[port][1] = states[1];
++            std::fprintf(stderr, "[pad-trigger] port %d state L2 %d R2 %d\n", port, states[0], states[1]);
++        }
++    } logStates{states, port};
++    // Changed by PlayroomNative (2026-12-01): with the effects turned off (ANYPS5_TRIGGER_STRENGTH=0) a DualSense reports
++    // no effect state, so the state comes from the trigger's travel as for other pads.
++    if (!slot.liveTriggerStatusValid || TriggerStrengthPercent() == 0) {
+         // Changed by PlayroomNative (2026-11-30): without a DualSense trigger report (DualShock 4, Xbox and other pads,
+         // keyboard) the state used to stay 0, so a title that waits for a weapon trigger to fire (Astro's Playroom's
+         // minigun on R2) never fired. Work it out from the trigger's travel and the effect the title set instead.
+@@ -811,10 +904,27 @@ extern "C" void PadGetTriggerEffectState_nid_postfix(int port, std::int32_t* sta
+                 default: states[trigger] = 0; break;
+             }
+         }
+-        return;
++    } else {
++        states[0] = triggerState(slot.liveTriggerEffects[0], slot.liveTriggerStatuses[0]);
++        states[1] = triggerState(slot.liveTriggerEffects[1], slot.liveTriggerStatuses[1]);
++    }
++    // Changed by PlayroomNative (2026-12-01), as KytyPS5 found (KytyPS5/KytyPS5#1132, GPL-2.0): a feedback or vibration
++    // effect that starts at position 0 reported "pushing" / "firing" on an untouched trigger, so a title waiting for the
++    // change from no force to pushing never saw it (Astro's Playroom's gacha capsules did not break on R2) and a
++    // vibration gun could fire by itself. Those states now need the trigger pressed a little (8 of 255).
++    const std::uint32_t buttons = slot.state.buttons;
++    const std::uint8_t travel[2] = {
++        slot.state.analogButtonsL2 == 0 && (buttons & 0x100u) != 0 ? std::uint8_t{255} : slot.state.analogButtonsL2,
++        slot.state.analogButtonsR2 == 0 && (buttons & 0x200u) != 0 ? std::uint8_t{255} : slot.state.analogButtonsR2};
++    for (int trigger = 0; trigger < 2; ++trigger) {
++        if (travel[trigger] >= 8) continue;
++        if (states[trigger] == 2) states[trigger] = 1;        // feedback: no force yet
++        else if (states[trigger] == 7) states[trigger] = 6;   // vibration: not firing yet
+     }
+-    states[0] = triggerState(slot.liveTriggerEffects[0], slot.liveTriggerStatuses[0]);
+-    states[1] = triggerState(slot.liveTriggerEffects[1], slot.liveTriggerStatuses[1]);
++}
++
++extern "C" int PadTriggerStrengthPercent_nid_postfix() {
++    return TriggerStrengthPercent();
+ }
+ 
+ extern "C" void PadSubmitAudioHapticsForPort_nid_postfix(int port, std::uint8_t large, std::uint8_t small) {

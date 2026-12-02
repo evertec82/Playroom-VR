@@ -1,0 +1,1726 @@
+diff --git a/core/kyty/graphics/host_gpu/renderer/playroomFgInputs.h b/core/kyty/graphics/host_gpu/renderer/playroomFgInputs.h
+new file mode 100644
+index 0000000000..d410dabc9b
+--- /dev/null
++++ b/core/kyty/graphics/host_gpu/renderer/playroomFgInputs.h
+@@ -0,0 +1,67 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PLAYROOMFGINPUTS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PLAYROOMFGINPUTS_H_
++
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/image/image.h"
++
++#include <array>
++
++namespace Libs::Graphics {
++
++struct PlayroomFgMetadata {
++	std::array<float, 16> view {};
++	std::array<float, 16> projection {};
++	vk::Extent2D render_extent {};
++	uint64_t draw_flip = 0;
++	float jitter_x = 0.0f;
++	float jitter_y = 0.0f;
++};
++
++struct PlayroomFgSource {
++	TableImageRef image;
++	vk::Image backing;
++	uint64_t address = 0;
++	uint64_t writes = 0;
++};
++
++struct PlayroomFgCandidate {
++	PlayroomFgSource motion;
++	PlayroomFgSource depth;
++	PlayroomFgMetadata metadata;
++};
++
++struct PlayroomFgImage {
++	VulkanImage image;
++	vk::ImageView view = nullptr;
++
++	[[nodiscard]] bool Prepare(GraphicContext& graphics, const Image& source,
++	                           vk::ImageAspectFlagBits aspect);
++	void Copy(CommandRecorder command, Image& source, vk::ImageAspectFlagBits aspect);
++	void Destroy(GraphicContext& graphics);
++};
++
++struct PlayroomFgSwapchainInfo {
++	vk::Extent2D extent {};
++	vk::Format format = vk::Format::eUndefined;
++	uint32_t image_count = 0;
++	bool focused = false;
++};
++
++struct PlayroomFgLease {
++	vk::Semaphore semaphore = nullptr;
++	uint64_t value = 0;
++};
++
++struct PlayroomFgFrame {
++	PlayroomFgImage motion;
++	PlayroomFgImage depth;
++	PlayroomFgMetadata metadata;
++	PlayroomFgLease sdk_lease;
++	uint64_t producer_tick = 0;
++	bool valid = false;
++	bool sdk_attempted = false;
++};
++
++}
++
++#endif
+diff --git a/core/kyty/graphics/host_gpu/renderer/render.h b/core/kyty/graphics/host_gpu/renderer/render.h
+index 1962c821d1..30fa4b571f 100644
+--- a/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -1,6 +1,9 @@
+ #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
+ #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
+ 
++#if defined(ANYPS5_KYTY)
++#include "graphics/host_gpu/renderer/playroomFgInputs.h"
++#endif
+ #include "common/abi.h"
+ #include "common/assert.h"
+ #include "common/common.h"
+@@ -199,6 +202,13 @@ public:
+ 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+ 	                      bool async_compute);
+ 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
++#if defined(ANYPS5_KYTY)
++	[[nodiscard]] bool WantsPlayroomFgInputs() const;
++	void SetPlayroomFgCaptureRequest(bool (*wants_capture)() noexcept) noexcept {
++		m_playroom_fg_wants_capture = wants_capture;
++	}
++	[[nodiscard]] const char* CapturePlayroomFgInputs(CommandBuffer& buffer, PlayroomFgFrame& frame);
++#endif
+ 	void DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+ 	                             bool async_compute);
+ 	RayTracingCheck& RtCheck();
+@@ -653,6 +663,8 @@ private:
+ #if defined(ANYPS5_KYTY)
+ 	PlayroomDlss*             m_playroom_dlss = nullptr;
+ 	PlayroomHud*                          m_playroom_hud = nullptr;
++	std::optional<PlayroomFgCandidate>    m_playroom_fg_candidate;
++	bool (*m_playroom_fg_wants_capture)() noexcept = nullptr;
+ 
+ #endif
+ 	TableResolutions                      m_table_resolutions;
+diff --git a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+index 53cd078139..a7e5246572 100644
+--- a/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -2147,8 +2147,8 @@ static bool PlayroomHudViewport(const DynamicState& state, const RenderState& re
+ 	       static_cast<uint64_t>(scissor.offset.y) + scissor.extent.height <= rendering.height;
+ }
+ struct PlayroomCameraSample {
+-	float projection_x;
+-	float projection_y;
++	std::array<float, 16> view;
++	std::array<float, 16> projection;
+ };
+ 
+ static std::optional<PlayroomCameraSample>
+@@ -2179,18 +2179,27 @@ ReadPlayroomCamera(std::span<PreparedBindings* const> vertex, unsigned& reads_re
+ 				    !std::all_of(view, projection + 16, [](float value) { return std::isfinite(value); })) {
+ 					continue;
+ 				}
+-				return PlayroomCameraSample {projection[8], projection[9]};
++				PlayroomCameraSample sample {};
++				std::copy_n(view, sample.view.size(), sample.view.begin());
++				std::copy_n(projection, sample.projection.size(), sample.projection.begin());
++				return sample;
+ 			}
+ 		}
+ 	}
+ 	return std::nullopt;
+ }
+ 
++bool RenderExecutor::WantsPlayroomFgInputs() const {
++	return m_playroom_fg_wants_capture && m_playroom_fg_wants_capture();
++}
++
+ void RenderExecutor::TrackPlayroomTemporalInputs(CommandBuffer& buffer, const DrawRenderState& state,
+                                                const PreparedBindings& pixel,
+                                                std::span<PreparedBindings* const> vertex,
+                                                const DrawTargets& targets) {
+-	if (!PlayroomDlssPending()) return;
++	const bool dlss = PlayroomDlssPending();
++	const bool frame_generation = WantsPlayroomFgInputs();
++	if (!dlss && !frame_generation) return;
+ 
+ 	struct FrameState {
+ 		uint64_t flip = 0;
+@@ -2235,10 +2244,25 @@ void RenderExecutor::TrackPlayroomTemporalInputs(CommandBuffer& buffer, const Dr
+ 		frame.reported = true;
+ 		if (!frame.camera || frame.motion_writer != inputs.learned_motion) return;
+ 		const auto& camera = *frame.camera;
+-		const float jitter_x = -camera.projection_x * (motion.extent.width * 0.5f);
+-		const float jitter_y = camera.projection_y * (motion.extent.height * 0.5f);
+-		EvaluatePlayroomDlss(buffer, pixel.images[1], pixel.images[0], frame.depth_image,
+-		                     frame.depth, targets.colors[0], jitter_x, jitter_y, flip);
++		const float jitter_x = -camera.projection[8] * (motion.extent.width * 0.5f);
++		const float jitter_y = camera.projection[9] * (motion.extent.height * 0.5f);
++		if (frame_generation && std::isfinite(jitter_x) && std::isfinite(jitter_y) &&
++		    std::abs(jitter_x) <= 1.5f && std::abs(jitter_y) <= 1.5f) {
++			auto& images = m_context.GetTextureCache().m_slot_images;
++			const auto motion_ref = pixel.images[0].TableImage();
++			const auto* motion_image = motion_ref.Get(images);
++			const auto* depth_image = frame.depth_image.Get(images);
++			if (motion_image && depth_image) {
++				m_playroom_fg_candidate = PlayroomFgCandidate {
++				    {motion_ref, motion_image->backing.image, frame.motion_writer, motion_image->write_count},
++				    {frame.depth_image, depth_image->backing.image, frame.depth, depth_image->write_count},
++				    {camera.view, camera.projection, inputs.extent, flip, jitter_x, jitter_y}};
++			}
++		}
++		if (dlss) {
++			EvaluatePlayroomDlss(buffer, pixel.images[1], pixel.images[0], frame.depth_image,
++			                     frame.depth, targets.colors[0], jitter_x, jitter_y, flip);
++		}
+ 		return;
+ 	}
+ 
+@@ -2267,6 +2291,48 @@ void RenderExecutor::TrackPlayroomTemporalInputs(CommandBuffer& buffer, const Dr
+ 	}
+ }
+ 
++const char* RenderExecutor::CapturePlayroomFgInputs(CommandBuffer& buffer, PlayroomFgFrame& frame) {
++	const auto candidate = std::exchange(m_playroom_fg_candidate, std::nullopt);
++	if (!candidate || m_context.FlipNumber() == 0 ||
++	    candidate->metadata.draw_flip != m_context.FlipNumber() - 1) {
++		return "no matching TAA motion, depth and camera for this flip";
++	}
++	const auto extent = candidate->metadata.render_extent;
++	auto& images = m_context.GetTextureCache().m_slot_images;
++	const auto find = [&](const PlayroomFgSource& source, vk::Format format) -> Image* {
++		auto* image = source.image.Get(images);
++		if (!image || !image->registered || image->binding.needs_rebind || image->depth_id ||
++		    image->info.data.address != source.address || image->write_count != source.writes ||
++		    image->IsCpuDirty() || image->IsBufferModified() ||
++		    image->backing.image == nullptr || image->backing.image != source.backing ||
++		    image->backing.format != format ||
++		    image->backing.extent != vk::Extent3D {extent.width, extent.height, 1} ||
++		    image->backing.samples != 1 || image->backing.layers != 1 ||
++		    image->backing.mip_levels != 1 ||
++		    !(image->backing.usage & vk::ImageUsageFlagBits::eTransferSrc)) {
++			return nullptr;
++		}
++		return image;
++	};
++	auto* motion = find(candidate->motion, vk::Format::eR16G16Sfloat);
++	if (!motion) return "motion changed since TAA or has an incompatible backing";
++	auto* depth = find(candidate->depth, vk::Format::eD32SfloatS8Uint);
++	if (!depth) return "depth changed since TAA or has an incompatible backing";
++	auto& graphics = m_context.GetGraphics();
++	constexpr auto color_aspect = vk::ImageAspectFlagBits::eColor;
++	constexpr auto depth_aspect = vk::ImageAspectFlagBits::eDepth;
++	if (!frame.motion.Prepare(graphics, *motion, color_aspect) ||
++	    !frame.depth.Prepare(graphics, *depth, depth_aspect)) {
++		return "could not allocate the owned motion/depth inputs";
++	}
++	buffer.EndRendering();
++	frame.motion.Copy(buffer.Handle(), *motion, color_aspect);
++	frame.depth.Copy(buffer.Handle(), *depth, depth_aspect);
++	frame.metadata = candidate->metadata;
++	frame.producer_tick = m_context.GetCommandScheduler().CurrentTick();
++	frame.valid = true;
++	return nullptr;
++}
+ #endif
+ 
+ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
+diff --git a/core/kyty/graphics/presentation/presenter.h b/core/kyty/graphics/presentation/presenter.h
+index 0c3eea8152..9cc3febd6e 100644
+--- a/core/kyty/graphics/presentation/presenter.h
++++ b/core/kyty/graphics/presentation/presenter.h
+@@ -27,7 +27,8 @@ public:
+ 	KYTY_CLASS_NO_COPY(Presenter);
+ 
+ 	[[nodiscard]] Frame&         PrepareFrame(CommandBuffer& command, const ImageInfo& info,
+-	                                          uint64_t video_out_format, bool headset);
++	                                          uint64_t video_out_format, bool headset,
++	                                          bool capture_playroom_fg = false);
+ 	[[nodiscard]] Frame&         PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
+ 	                                               CommandBuffer* producer = nullptr);
+ 	[[nodiscard]] bool           PresentLastFrame();
+diff --git a/core/kyty/graphics/presentation/window/swapchain.cpp b/core/kyty/graphics/presentation/window/swapchain.cpp
+index ef66e25124..d09e1f324d 100644
+--- a/core/kyty/graphics/presentation/window/swapchain.cpp
++++ b/core/kyty/graphics/presentation/window/swapchain.cpp
+@@ -28,17 +28,97 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <fmt/format.h>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <string>
+ #include <vector>
+ #include <vulkan/vk_platform.h>
+ 
+ namespace Libs::Graphics {
+ 
++#if defined(ANYPS5_KYTY)
++bool PlayroomFgImage::Prepare(GraphicContext& graphics, const Image& source,
++                              vk::ImageAspectFlagBits aspect) {
++	const auto& original = source.backing;
++	if (image.image && image.format == original.format && image.extent == original.extent) return true;
++
++	constexpr auto required = vk::FormatFeatureFlagBits::eSampledImage |
++	                          vk::FormatFeatureFlagBits::eTransferDst;
++	if ((graphics.GetFormatProperties(original.format).optimalTilingFeatures & required) != required) {
++		return false;
++	}
++	Destroy(graphics);
++	const vk::ImageCreateInfo create {
++	    .imageType = vk::ImageType::e2D,
++	    .format = original.format,
++	    .extent = original.extent,
++	    .mipLevels = 1,
++	    .arrayLayers = 1,
++	    .samples = vk::SampleCountFlagBits::e1,
++	    .tiling = vk::ImageTiling::eOptimal,
++	    .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
++	    .sharingMode = vk::SharingMode::eExclusive,
++	    .initialLayout = vk::ImageLayout::eUndefined};
++	if (!graphics.CreateImage(create, image)) return false;
++	const vk::ImageViewCreateInfo view_info {
++	    .image = image.image,
++	    .viewType = vk::ImageViewType::e2D,
++	    .format = image.format,
++	    .subresourceRange = {aspect, 0, 1, 0, 1}};
++	if (graphics.device.createImageView(&view_info, nullptr, &view) != vk::Result::eSuccess) {
++		Destroy(graphics);
++		return false;
++	}
++	return true;
++}
++
++void PlayroomFgImage::Copy(CommandRecorder command, Image& source, vk::ImageAspectFlagBits aspect) {
++	vk::ImageAspectFlags aspects = aspect;
++	if (image.format == vk::Format::eD32SfloatS8Uint) aspects |= vk::ImageAspectFlagBits::eStencil;
++	const auto transit = [&](vk::ImageLayout layout, vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
++		const vk::ImageMemoryBarrier2 barrier {
++		    .srcStageMask = image.state.pl_stage,
++		    .srcAccessMask = image.state.access_mask,
++		    .dstStageMask = stage,
++		    .dstAccessMask = access,
++		    .oldLayout = image.state.layout,
++		    .newLayout = layout,
++		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++		    .image = image.image,
++		    .subresourceRange = {aspects, 0, 1, 0, 1}};
++		command.pipelineBarrier2(vk::DependencyInfo {.imageMemoryBarrierCount = 1,
++		                                            .pImageMemoryBarriers = &barrier});
++		image.state = {stage, access, layout};
++	};
++	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {}, command);
++	transit(vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eTransfer,
++	        vk::AccessFlagBits2::eTransferWrite);
++	const vk::ImageCopy region {
++	    .srcSubresource = {aspect, 0, 0, 1},
++	    .dstSubresource = {aspect, 0, 0, 1},
++	    .extent = image.extent};
++	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
++	                  vk::ImageLayout::eTransferDstOptimal, region);
++	transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eAllCommands,
++	        vk::AccessFlagBits2::eShaderRead);
++}
++
++void PlayroomFgImage::Destroy(GraphicContext& graphics) {
++	if (view) {
++		graphics.device.destroyImageView(view, nullptr);
++		view = nullptr;
++	}
++	if (image.image) graphics.DeleteImage(image);
++}
++#endif
++
+ struct Presenter::Frame {
+ 	VulkanImage   image;
+ 	vk::ImageView view         = nullptr;
+@@ -46,6 +126,9 @@ struct Presenter::Frame {
+ 	bool          busy         = false;
+ 	uint32_t      source_flags = 0;
+ 	bool          blank        = false;
++#if defined(ANYPS5_KYTY)
++	PlayroomFgFrame playroom_fg;
++#endif
+ 
+ 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
+ 	void Transit(CommandRecorder command, vk::ImageLayout layout, vk::AccessFlags2 access);
+@@ -59,7 +142,19 @@ public:
+ 	    : m_window(window), m_scheduler(scheduler) {}
+ 	~FramePool() {
+ 		m_scheduler.Wait(m_scheduler.CurrentTick() - 1);
++#if defined(ANYPS5_KYTY)
++		DrainPlayroomFgLeases();
++		uint64_t last_producer_tick = 0;
++		for (const auto& frame: m_frames) {
++			last_producer_tick = std::max(last_producer_tick, frame->playroom_fg.producer_tick);
++		}
++		if (last_producer_tick) m_window.render_context->GetCommandScheduler().Wait(last_producer_tick);
++#endif
+ 		for (auto& frame: m_frames) {
++#if defined(ANYPS5_KYTY)
++			frame->playroom_fg.motion.Destroy(m_window.graphic_ctx);
++			frame->playroom_fg.depth.Destroy(m_window.graphic_ctx);
++#endif
+ 			m_window.graphic_ctx.device.destroyImageView(frame->view, nullptr);
+ 			if (frame->image.image != nullptr) {
+ 				m_window.graphic_ctx.DeleteImage(frame->image);
+@@ -80,6 +175,22 @@ public:
+ 		}
+ 	}
+ 
++#if defined(ANYPS5_KYTY)
++	void DrainPlayroomFgLeases() {
++		Common::LockGuard lock(m_mutex);
++		for (auto& frame: m_frames) {
++			auto& lease = frame->playroom_fg.sdk_lease;
++			if (!lease.semaphore || !lease.value) continue;
++			const vk::SemaphoreWaitInfo info {.semaphoreCount = 1,
++			                                  .pSemaphores = &lease.semaphore,
++			                                  .pValues = &lease.value};
++			const auto result = m_window.graphic_ctx.device.waitSemaphores(&info, UINT64_MAX);
++			EXIT_IF(result != vk::Result::eSuccess);
++			lease = {};
++		}
++	}
++#endif
++
+ 	void SetFormat(vk::Format format) {
+ 		Common::LockGuard lock(m_mutex);
+ 		m_format = format;
+@@ -92,24 +203,54 @@ public:
+ 
+ 	Presenter::Frame* Acquire(vk::Extent2D extent, vk::Format format) {
+ 		m_mutex.Lock();
+-		if (m_free.empty()) {
++		const auto reusable = [&](const auto* frame) {
++#if defined(ANYPS5_KYTY)
++			const auto tick = frame->playroom_fg.producer_tick;
++			if (tick && !m_window.render_context->GetCommandScheduler().IsFree(tick)) return false;
++			const auto& lease = frame->playroom_fg.sdk_lease;
++			if (!lease.semaphore || !lease.value) return true;
++			uint64_t complete = 0;
++			return m_window.graphic_ctx.device.getSemaphoreCounterValue(lease.semaphore, &complete) ==
++			           vk::Result::eSuccess && complete >= lease.value;
++#else
++			(void)frame;
++			return true;
++#endif
++		};
++		auto selected = std::ranges::find_if(m_free, [&](const auto* frame) {
++			return frame->image.extent.width == extent.width &&
++			       frame->image.extent.height == extent.height && frame->image.format == format &&
++			       reusable(frame);
++		});
++		if (selected == m_free.end()) {
++			for (auto it = m_free.end(); it != m_free.begin();) {
++				if (reusable(*--it)) {
++					selected = it;
++					break;
++				}
++			}
++		}
++		if (selected == m_free.end()) {
+ 			auto frame = std::make_unique<Presenter::Frame>();
+ 			m_free.push_back(frame.get());
+ 			m_frames.push_back(std::move(frame));
++			selected = m_free.end() - 1;
+ 		}
+-		const auto compatible = std::ranges::find_if(m_free, [&](const auto* frame) {
+-			return frame->image.extent.width == extent.width &&
+-			       frame->image.extent.height == extent.height && frame->image.format == format;
+-		});
+-		auto*      frame      = compatible == m_free.end() ? m_free.back() : *compatible;
+-		if (compatible != m_free.end()) {
+-			*compatible = m_free.back();
+-		}
++		auto* frame = *selected;
++		*selected = m_free.back();
+ 		m_free.pop_back();
+ 		frame->busy = true;
++#if defined(ANYPS5_KYTY)
++		frame->playroom_fg.sdk_lease = {};
++#endif
+ 		m_mutex.Unlock();
+ 
+ 		m_scheduler.Wait(frame->present_tick);
++#if defined(ANYPS5_KYTY)
++		frame->playroom_fg.valid = false;
++			frame->playroom_fg.sdk_attempted = false;
++		frame->playroom_fg.producer_tick = 0;
++#endif
+ 		return frame;
+ 	}
+ 
+@@ -254,6 +395,7 @@ public:
+ 		return static_cast<uint32_t>(m_images.size());
+ 	}
+ 	[[nodiscard]] vk::Format Format() const noexcept { return m_format; }
++	[[nodiscard]] vk::Extent2D Extent() const noexcept { return m_extent; }
+ 	[[nodiscard]] bool IsHdrSupported() const noexcept { return m_hdr_supported.load(); }
+ 	[[nodiscard]] bool Suboptimal() const { return m_suboptimal; }
+ 	bool SetHdr(bool hdr) {
+@@ -329,6 +471,7 @@ struct Presenter::Impl {
+ 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
+ 	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
+ #if defined(ANYPS5_KYTY)
++		renderer.GetRenderExecutor().SetPlayroomFgCaptureRequest(owner.playroom_fg.wants_capture);
+ 		if (owner.surface == nullptr) {
+ 			return;
+ 		}
+@@ -337,7 +480,27 @@ struct Presenter::Impl {
+ 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
+ 	}
+ 
++	~Impl() {
++#if defined(ANYPS5_KYTY)
++		frames.DrainPlayroomFgLeases();
++		ResetPlayroomFg();
++#endif
++	}
++
++#if defined(ANYPS5_KYTY)
++	void ResetPlayroomFg() noexcept {
++		if (playroom_fg_started) {
++			window.playroom_fg.reset();
++			playroom_fg_started = false;
++		}
++	}
++#endif
++
+ 	bool RecoverSwapchain(bool repeat) {
++#if defined(ANYPS5_KYTY)
++		frames.DrainPlayroomFgLeases();
++		ResetPlayroomFg();
++#endif
+ 		if (!swapchain.Recreate(present_scheduler, recovery == Swapchain::Status::SurfaceLost, repeat)) {
+ 			return false;
+ 		}
+@@ -389,6 +552,9 @@ struct Presenter::Impl {
+ 	Swapchain::Status     recovery = Swapchain::Status::Success;
+ 	std::array<Layer, 2>  layers {};
+ 	std::atomic<uint64_t> presented_overlay_revision {0};
++#if defined(ANYPS5_KYTY)
++	bool playroom_fg_started = false;
++#endif
+ };
+ 
+ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+@@ -1667,7 +1833,8 @@ void Presenter::AttachSurface() {
+ #endif
+ 
+ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
+-                                          uint64_t video_out_format, bool headset) {
++                                          uint64_t video_out_format, bool headset,
++                                          bool capture_playroom_fg) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(buffer.IsInvalid());
+ 	auto frame_format = info.pixel_format;
+@@ -1687,6 +1854,14 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
+ 	}
+ 	frame->Configure(m_impl->window.graphic_ctx, {copy.extent.width, copy.extent.height}, frame_format);
+ 	frame->CopyFrom(buffer, image, copy);
++#if defined(ANYPS5_KYTY)
++	auto& executor = m_impl->renderer.GetRenderExecutor();
++	if (capture_playroom_fg && !headset && executor.WantsPlayroomFgInputs()) {
++		(void)executor.CapturePlayroomFgInputs(buffer, frame->playroom_fg);
++	}
++#else
++	(void)capture_playroom_fg;
++#endif
+ 	if (headset) {
+ 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,
+ 		               vk::AccessFlagBits2::eTransferRead);
+@@ -1783,11 +1958,16 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+ 	ScopedTimer present_time(Counter::PresentNs);
+ 
+ 	const auto overlay_visual = GetSystemOverlayVisualState();
+-	const auto* main_frame = layers[0].frame;
++	auto* main_frame = layers[0].frame;
+ 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
+ 	                         swapchain.SetHdr((main_frame->source_flags & 4u) != 0);
+ 	const auto extent = swapchain.CheckExtent();
+-	if (extent == Swapchain::Status::Busy) return false;
++	if (extent == Swapchain::Status::Busy) {
++#if defined(ANYPS5_KYTY)
++		ResetPlayroomFg();
++#endif
++		return false;
++	}
+ 	if (recovery == Swapchain::Status::Success && (hdr_changed || extent == Swapchain::Status::Recreate || swapchain.Suboptimal())) {
+ 		recovery = Swapchain::Status::Recreate;
+ 	}
+@@ -1824,7 +2004,27 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+ 				layer.frame->present_tick = tick;
+ 			}
+ 		}
++#if defined(ANYPS5_KYTY)
++		auto* fg = main_frame ? &main_frame->playroom_fg : nullptr;
++		const auto& callbacks = window.playroom_fg;
++		bool tagged = false;
++		if (!repeat && fg && !main_frame->blank && fg->valid && !fg->sdk_attempted &&
++		    callbacks.before_present && callbacks.after_present && callbacks.reset) {
++			fg->sdk_attempted = true;
++			const PlayroomFgSwapchainInfo info {swapchain.Extent(), swapchain.Format(),
++			                                    swapchain.ImageCount(), window.PlayroomFgWindowFocused()};
++			tagged = callbacks.before_present(*fg, info);
++			if (tagged) playroom_fg_started = true;
++		}
++		if (!tagged) ResetPlayroomFg();
++#endif
+ 		status = swapchain.Present(repeat);
++#if defined(ANYPS5_KYTY)
++		if (tagged) {
++			fg->sdk_lease = callbacks.after_present(status == Swapchain::Status::Success);
++			if (status != Swapchain::Status::Success) ResetPlayroomFg();
++		}
++#endif
+ 		if (status != Swapchain::Status::Success) {
+ 			recovery = status;
+ 			if (repeat) return false;
+diff --git a/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index 43e268d4d7..c8c6b98508 100644
+--- a/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -48,6 +48,21 @@
+ 
+ namespace Libs::Graphics {
+ 
++#if defined(ANYPS5_KYTY)
++bool WindowContext::PlayroomFgWindowFocused() const noexcept {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	static const bool interactive_session = [] {
++		DWORD session = 0;
++		return ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0;
++	}();
++	const auto native = static_cast<HWND>(host_native_window);
++	return interactive_session && native && GetForegroundWindow() == native && !IsIconic(native);
++#else
++	return false;
++#endif
++}
++#endif
++
+ struct VulkanExtensions {
+ 	bool enable_validation_layers = false;
+ 
+@@ -422,7 +437,8 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
+ 
+ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+                                      std::vector<const char*> device_extensions,
+-                                     const std::vector<const char*>& instance_extensions) {
++                                     const std::vector<const char*>& instance_extensions,
++                                     bool permit_present_fences) {
+ 	const auto physical_device = graphics.physical_device;
+ 	const auto queue_family    = graphics.queue_family;
+ 	EXIT_IF(physical_device == nullptr);
+@@ -789,7 +805,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	           HasExtension(available_extensions, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+ 		maintenance = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+ 	}
+-	if (maintenance != nullptr) {
++	if (permit_present_fences && maintenance != nullptr) {
+ 		vk::PhysicalDeviceFeatures2 features {.pNext = &presentation};
+ 		physical_device.getFeatures2(&features);
+ 		if (presentation.swapchainMaintenance1) {
+@@ -1227,7 +1243,8 @@ void WindowContext::CreateVulkan() {
+ 	graphic_ctx.supports_block_texel_view = block_texel_view_props.result == vk::Result::eSuccess;
+ 	LOGF("Block Texel View support: %s\n", graphic_ctx.supports_block_texel_view ? "Yes" : "No");
+ 
+-	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions), r.required_extensions);
++	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions),
++	                                        r.required_extensions, permit_present_fences);
+ 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+ 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
+ 	EXIT_IF(graphic_ctx.queue == nullptr);
+@@ -1340,7 +1357,7 @@ bool CreateHeadlessVulkan(GraphicContext& graphics, const VulkanDeviceIdentity*
+ 		}
+ 	}
+ 	graphics.physical_device.getMemoryProperties(&graphics.physical_device_memory_properties);
+-	graphics.device = VulkanCreateDevice(graphics, RequiredDeviceExtensions(), extensions);
++	graphics.device = VulkanCreateDevice(graphics, RequiredDeviceExtensions(), extensions, true);
+ 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.device);
+ 	return true;
+ #else
+diff --git a/core/kyty/graphics/presentation/window/windowInternal.h b/core/kyty/graphics/presentation/window/windowInternal.h
+index 5b889e6ab4..9086450aa2 100644
+--- a/core/kyty/graphics/presentation/window/windowInternal.h
++++ b/core/kyty/graphics/presentation/window/windowInternal.h
+@@ -23,6 +23,19 @@ namespace Libs::Graphics {
+ class Presenter;
+ class RenderContext;
+ 
++#if defined(ANYPS5_KYTY)
++struct PlayroomFgFrame;
++struct PlayroomFgSwapchainInfo;
++struct PlayroomFgLease;
++
++struct PlayroomFgCallbacks {
++	bool (*wants_capture)() noexcept = nullptr;
++	bool (*before_present)(const PlayroomFgFrame&, const PlayroomFgSwapchainInfo&) noexcept = nullptr;
++	PlayroomFgLease (*after_present)(bool presented) noexcept = nullptr;
++	void (*reset)() noexcept = nullptr;
++};
++#endif
++
+ struct SurfaceCapabilities {
+ 	vk::SurfaceCapabilitiesKHR        capabilities {};
+ 	std::vector<vk::SurfaceFormatKHR> formats;
+@@ -64,9 +77,13 @@ struct WindowContext {
+ 	std::unique_ptr<RenderContext> render_context;
+ 	std::unique_ptr<Presenter>     presenter;
+ 	WindowLoopState                loop;
++	bool                           permit_present_fences = true;
+ 
+ 	Common::Mutex mutex;
+ #if defined(ANYPS5_KYTY)
++	[[nodiscard]] bool PlayroomFgWindowFocused() const noexcept;
++	PlayroomFgCallbacks playroom_fg;
++	void*                     host_native_window = nullptr;
+ 	PFN_vkGetInstanceProcAddr host_get_instance_proc_addr = nullptr;
+ 	std::vector<const char*>  host_extensions;
+ 	void*                     host_context = nullptr;
+diff --git a/core/libs/prx/libSceAgcDriver/CMakeLists.txt b/core/libs/prx/libSceAgcDriver/CMakeLists.txt
+index 01b3e1aa9f..096aa46fce 100644
+--- a/core/libs/prx/libSceAgcDriver/CMakeLists.txt
++++ b/core/libs/prx/libSceAgcDriver/CMakeLists.txt
+@@ -40,6 +40,19 @@ if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+     target_link_libraries(libSceAgcDriver PRIVATE "$<TARGET_PROPERTY:Kyty::gpu,ANYPS5_KYTY_ZSTD_ARCHIVE>")
+ endif()
+ target_link_libraries(libSceAgcDriver PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> SDL2-static libc libkernel ${CMAKE_DL_LIBS})
++option(ANYPS5_STREAMLINE_PROBE "Build optional Playroom Frame Generation with Streamline 2.14.1" OFF)
++if(ANYPS5_STREAMLINE_PROBE)
++    if(NOT WIN32 OR ANYPS5_KYTY_DLL)
++        message(FATAL_ERROR "Playroom Frame Generation requires the Windows static AnyKyty renderer")
++    endif()
++    set(ANYPS5_STREAMLINE_SDK "" CACHE PATH "Local NVIDIA Streamline 2.14.1 SDK directory")
++    if(NOT EXISTS "${ANYPS5_STREAMLINE_SDK}/include/sl.h")
++        message(FATAL_ERROR "Set ANYPS5_STREAMLINE_SDK to the local NVIDIA Streamline 2.14.1 SDK")
++    endif()
++    target_include_directories(libSceAgcDriver SYSTEM PRIVATE "${ANYPS5_STREAMLINE_SDK}/include")
++    target_compile_definitions(libSceAgcDriver PUBLIC ANYPS5_STREAMLINE_PROBE=1)
++    target_link_libraries(libSceAgcDriver PRIVATE wintrust crypt32)
++endif()
+ target_link_options(libSceAgcDriver PRIVATE LINKER:--undefined=SDL_ShowMessageBox)
+ configure_windows_unwind(libSceAgcDriver)
+ if(WIN32)
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp b/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp
+index 57d27cedc9..7644a30a1b 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/include/Presentation.hpp
+@@ -29,6 +29,7 @@ struct PresentationWindow {
+     PresentationIdle* idle = nullptr;
+     void (*pumpEvents)() = nullptr;
+     bool (*recentFlip)() = nullptr;
++    void* native_window = nullptr;
+ };
+ 
+ }
+@@ -42,5 +43,8 @@ extern "C" void AgcDriverSetSystemOverlay_nid_postfix(const ImeKeyboardView* vie
+ extern "C" void AgcDriverSetSystemDialog_nid_postfix(const ModalDialogView* view);
+ extern "C" void AgcDriverReportFailure_nid_postfix(std::exception_ptr error);
+ extern "C" void AgcDriverPrestartGpu_nid_postfix();
++#if defined(ANYPS5_STREAMLINE_PROBE)
++extern "C" const char* AgcDriverStreamlineLoaderPath_nid_postfix(PFN_vkGetInstanceProcAddr* expected);
++#endif
+ 
+ #endif
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.cpp
+new file mode 100644
+index 0000000000..ab4eb4ad7b
+--- /dev/null
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.cpp
+@@ -0,0 +1,754 @@
++#if defined(ANYPS5_STREAMLINE_PROBE)
++
++#include "prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.hpp"
++#include "graphics/host_gpu/renderer/playroomFgInputs.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++#include "loader/systemContent.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cassert>
++#include <cinttypes>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <type_traits>
++#include <vector>
++
++#include <windows.h>
++#include <softpub.h>
++#include <wincrypt.h>
++#include <wintrust.h>
++
++#include <sl.h>
++#include <sl_dlss_g.h>
++#include <sl_pcl.h>
++#include <sl_reflex.h>
++
++namespace KytyShim::StreamlineRuntime {
++namespace {
++
++static_assert(SL_VERSION_MAJOR == 2 && SL_VERSION_MINOR == 14 && SL_VERSION_PATCH == 1,
++              "Frame generation requires Streamline SDK 2.14.1");
++
++struct Runtime {
++    PFN_vkGetInstanceProcAddr loader = nullptr;
++    HMODULE interposer = nullptr;
++    PFun_slShutdown* shutdown = nullptr;
++    PFun_slIsFeatureSupported* supported = nullptr;
++    PFun_slIsFeatureLoaded* loaded = nullptr;
++    std::string loaderPath;
++    std::wstring pluginPath;
++};
++
++Runtime runtime;
++
++using Libs::Graphics::PlayroomFgFrame;
++using Libs::Graphics::PlayroomFgImage;
++using Libs::Graphics::PlayroomFgLease;
++using Libs::Graphics::PlayroomFgMetadata;
++using Libs::Graphics::PlayroomFgSwapchainInfo;
++using Matrix = std::array<std::array<double, 4>, 4>;
++
++struct CameraHistory {
++    Matrix worldToClip;
++    sl::float3 position;
++    sl::float3 forward;
++    float fov;
++    uint64_t flip = 0;
++};
++
++struct FrameFormat {
++    vk::Extent2D output;
++    vk::Extent2D render;
++    vk::Format color;
++    uint32_t imageCount;
++
++    bool operator==(const FrameFormat&) const = default;
++};
++
++struct Generation {
++    PFun_slGetNewFrameToken* tokenFor = nullptr;
++    PFun_slSetConstants* setConstants = nullptr;
++    PFun_slSetTagForFrame* setTags = nullptr;
++    PFun_slDLSSGSetOptions* setOptions = nullptr;
++    PFun_slDLSSGGetState* getState = nullptr;
++    PFun_slReflexSetOptions* setReflex = nullptr;
++    PFun_slReflexSleep* reflexSleep = nullptr;
++    PFun_slPCLSetMarker* marker = nullptr;
++    std::atomic_bool adapterReady = false;
++    std::atomic_bool failed = false;
++    std::optional<FrameFormat> format;
++    std::optional<CameraHistory> camera;
++    sl::FrameToken* token = nullptr;
++    uint32_t frameIndex = 0;
++    unsigned bindAttempts = 0;
++    unsigned errorsLogged = 0;
++    unsigned transitionsLogged = 0;
++    unsigned statusErrorsLogged = 0;
++    uint64_t taggedFrames = 0;
++    uint32_t successfulPresents = 0;
++    uint64_t activePresents = 0;
++    uint64_t displayedFrames = 0;
++    unsigned periodicReports = 0;
++    bool ready = false;
++    uint32_t active = 0;
++    std::optional<uint32_t> supportedFrames;
++} generation;
++
++const sl::ViewportHandle viewport {0};
++
++bool Enabled(const char* name) {
++    const auto* value = std::getenv(name);
++    return value != nullptr && std::strcmp(value, "1") == 0;
++}
++
++uint32_t RequestedGeneration() {
++    static const uint32_t requested = [] {
++        const auto* setting = std::getenv("PLAYROOM_FRAME_GENERATION");
++        if (!setting || std::string_view(setting) == "off") return 0u;
++        const std::string_view value(setting);
++        if (value.size() == 2 && value[0] >= '2' && value[0] <= '6' && value[1] == 'x') {
++            return static_cast<uint32_t>(value[0] - '1');
++        }
++        std::fprintf(stderr, "[playroom-fg] unknown request %s; keeping frame generation off\n", setting);
++        return 0u;
++    }();
++    return requested;
++}
++
++bool TagDryRun() {
++    static const bool requested = Enabled("PLAYROOM_FRAME_GENERATION_DRY_RUN");
++    return requested;
++}
++
++void ReportFailure(const char* operation, sl::Result result) {
++    if (generation.errorsLogged < 8) {
++        ++generation.errorsLogged;
++        std::fprintf(stderr, "[playroom-fg] %s returned %d\n", operation, static_cast<int>(result));
++    }
++}
++
++Matrix RowVectorMatrix(const std::array<float, 16>& columns) {
++    Matrix rows {};
++    for (size_t i = 0; i < rows.size(); ++i) {
++        std::copy_n(columns.begin() + i * 4, 4, rows[i].begin());
++    }
++    return rows;
++}
++
++Matrix Product(const Matrix& a, const Matrix& b) {
++    Matrix value {};
++    for (size_t row = 0; row < 4; ++row) {
++        for (size_t column = 0; column < 4; ++column) {
++            for (size_t k = 0; k < 4; ++k) value[row][column] += a[row][k] * b[k][column];
++        }
++    }
++    return value;
++}
++
++constexpr Matrix identity {{
++    {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1},
++}};
++
++std::optional<Matrix> Inverse(Matrix value) {
++    Matrix inverse = identity;
++    for (size_t column = 0; column < 4; ++column) {
++        size_t pivot = column;
++        for (size_t row = column + 1; row < 4; ++row) {
++            if (std::abs(value[row][column]) > std::abs(value[pivot][column])) pivot = row;
++        }
++        const double scale = value[pivot][column];
++        if (!std::isfinite(scale) || std::abs(scale) < 1e-12) return std::nullopt;
++        std::swap(value[column], value[pivot]);
++        std::swap(inverse[column], inverse[pivot]);
++        for (size_t k = 0; k < 4; ++k) {
++            value[column][k] /= scale;
++            inverse[column][k] /= scale;
++        }
++        for (size_t row = 0; row < 4; ++row) {
++            if (row == column) continue;
++            const double factor = value[row][column];
++            for (size_t k = 0; k < 4; ++k) {
++                value[row][k] -= factor * value[column][k];
++                inverse[row][k] -= factor * inverse[column][k];
++            }
++        }
++    }
++    return inverse;
++}
++
++bool SetMatrix(sl::float4x4& result, const Matrix& value) {
++    for (size_t row = 0; row < 4; ++row) {
++        const auto& v = value[row];
++        if (!std::ranges::all_of(v, [](double x) {
++                return std::isfinite(x) && std::abs(x) < sl::INVALID_FLOAT;
++            })) return false;
++        result[static_cast<uint32_t>(row)] =
++            sl::float4(static_cast<float>(v[0]), static_cast<float>(v[1]),
++                       static_cast<float>(v[2]), static_cast<float>(v[3]));
++    }
++    return true;
++}
++
++float Dot(const sl::float3& a, const sl::float3& b) {
++    return a.x * b.x + a.y * b.y + a.z * b.z;
++}
++
++std::optional<CameraHistory> SetCameraConstants(const PlayroomFgMetadata& frame,
++                                               const std::optional<CameraHistory>& previous,
++                                               sl::Constants& constants) {
++    const auto& v = frame.view;
++    auto p = frame.projection;
++    const auto finite = [](float x) { return std::isfinite(x); };
++    if (!std::ranges::all_of(v, finite) || !std::ranges::all_of(p, finite) ||
++        v[3] != 0 || v[7] != 0 || v[11] != 0 || v[15] != 1 ||
++        p[0] <= 0 || p[5] <= 0 || p[10] >= -1 || p[11] != -1 || p[14] >= 0 || p[15] != 0) {
++        return std::nullopt;
++    }
++
++    const float jitterX = p[8] * frame.render_extent.width * 0.5f;
++    const float jitterY = -p[9] * frame.render_extent.height * 0.5f;
++    if (!finite(frame.jitter_x) || !finite(frame.jitter_y) ||
++        std::abs(jitterX) > 1.5f || std::abs(jitterY) > 1.5f ||
++        std::abs(jitterX + frame.jitter_x) > 0.01f || std::abs(jitterY + frame.jitter_y) > 0.01f) {
++        return std::nullopt;
++    }
++    p[8] = p[9] = 0.0f;
++    const auto projection = RowVectorMatrix(p);
++    const auto worldToView = RowVectorMatrix(v);
++    CameraHistory current {Product(worldToView, projection), {}, {}, 0.0f, frame.draw_flip};
++    const auto inverseProjection = Inverse(projection);
++    const auto clipToWorld = Inverse(current.worldToClip);
++    if (!inverseProjection || !clipToWorld ||
++        !SetMatrix(constants.cameraViewToClip, projection) ||
++        !SetMatrix(constants.clipToCameraView, *inverseProjection)) {
++        return std::nullopt;
++    }
++
++    const sl::float3 right {v[0], v[4], v[8]}, up {v[1], v[5], v[9]}, back {v[2], v[6], v[10]};
++    const auto unit = [](const sl::float3& axis) { return std::abs(Dot(axis, axis) - 1.0f) < 0.05f; };
++    if (!unit(right) || !unit(up) || !unit(back) ||
++        std::abs(Dot(right, up)) >= 0.05f || std::abs(Dot(right, back)) >= 0.05f ||
++        std::abs(Dot(up, back)) >= 0.05f) {
++        return std::nullopt;
++    }
++    current.position = {
++        -(right.x * v[12] + up.x * v[13] + back.x * v[14]),
++        -(right.y * v[12] + up.y * v[13] + back.y * v[14]),
++        -(right.z * v[12] + up.z * v[13] + back.z * v[14]),
++    };
++    current.forward = {-back.x, -back.y, -back.z};
++    current.fov = 2.0f * std::atan(1.0f / p[5]);
++    constants.cameraNear = p[14] / (p[10] - 1.0f);
++    constants.cameraFar = p[14] / (p[10] + 1.0f);
++    constants.cameraFOV = current.fov;
++    constants.cameraAspectRatio = p[5] / p[0];
++    if (!finite(current.position.x) || !finite(current.position.y) || !finite(current.position.z) ||
++        !finite(constants.cameraNear) || !finite(constants.cameraFar) ||
++        !finite(constants.cameraAspectRatio) || constants.cameraAspectRatio <= 0.0f ||
++        constants.cameraNear <= 0.0f ||
++        constants.cameraFar <= constants.cameraNear) {
++        return std::nullopt;
++    }
++
++    bool contiguous = previous && current.flip > previous->flip && current.flip - previous->flip == 1;
++    if (contiguous) {
++        const sl::float3 delta {current.position.x - previous->position.x,
++                                current.position.y - previous->position.y,
++                                current.position.z - previous->position.z};
++        const float cutDistance = std::max(1.0f, constants.cameraNear * 100.0f);
++        contiguous = Dot(delta, delta) <= cutDistance * cutDistance &&
++                     Dot(current.forward, previous->forward) >= 0.5f &&
++                     std::abs(current.fov - previous->fov) <= current.fov * 0.2f;
++    }
++    const auto clipToPrev = contiguous ? Product(*clipToWorld, previous->worldToClip) : identity;
++    const auto prevToClip = Inverse(clipToPrev);
++    if (!prevToClip || !SetMatrix(constants.clipToPrevClip, clipToPrev) ||
++        !SetMatrix(constants.prevClipToClip, *prevToClip)) {
++        return std::nullopt;
++    }
++    SetMatrix(constants.clipToLensClip, identity);
++    constants.jitterOffset = {jitterX, jitterY};
++    constants.mvecScale = {-1.0f, -1.0f}; // Playroom TAA uses current minus previous in UV units.
++    constants.cameraPinholeOffset = {0.0f, 0.0f};
++    constants.cameraPos = current.position;
++    constants.cameraRight = right;
++    constants.cameraUp = up;
++    constants.cameraFwd = current.forward;
++    constants.depthInverted = sl::Boolean::eFalse;
++    constants.cameraMotionIncluded = sl::Boolean::eTrue;
++    constants.motionVectors3D = sl::Boolean::eFalse;
++    constants.reset = contiguous ? sl::Boolean::eFalse : sl::Boolean::eTrue;
++    return current;
++}
++
++void Report(const char* message) {
++    std::fprintf(stderr, "[playroom-fg] %s\n", message);
++}
++
++bool VerifyNvidiaSignature(const std::filesystem::path& path) {
++    WINTRUST_FILE_INFO file{};
++    file.cbStruct = sizeof(file);
++    file.pcwszFilePath = path.c_str();
++    WINTRUST_DATA data{};
++    data.cbStruct = sizeof(data);
++    data.dwUIChoice = WTD_UI_NONE;
++    data.fdwRevocationChecks = WTD_REVOKE_NONE;
++    data.dwUnionChoice = WTD_CHOICE_FILE;
++    data.pFile = &file;
++    data.dwStateAction = WTD_STATEACTION_VERIFY;
++    data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
++    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
++    const auto result = WinVerifyTrust(nullptr, &action, &data);
++    bool trusted = false;
++    if (result == ERROR_SUCCESS) {
++        auto* provider = WTHelperProvDataFromStateData(data.hWVTStateData);
++        auto* signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : nullptr;
++        auto* certificate = signer ? WTHelperGetProvCertFromChain(signer, 0) : nullptr;
++        wchar_t name[128]{};
++        trusted = certificate && certificate->pCert &&
++                  CertGetNameStringW(certificate->pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0,
++                                     nullptr, name, static_cast<DWORD>(std::size(name))) > 1 &&
++                  std::wstring_view(name) == L"NVIDIA Corporation";
++    }
++    data.dwStateAction = WTD_STATEACTION_CLOSE;
++    WinVerifyTrust(nullptr, &action, &data);
++    return trusted;
++}
++
++template <typename Function>
++Function* Export(HMODULE module, const char* name) {
++    return reinterpret_cast<Function*>(reinterpret_cast<void*>(GetProcAddress(module, name)));
++}
++
++bool BindFrameGeneration() {
++    if (generation.ready) return true;
++    const auto getFunction = Export<PFun_slGetFeatureFunction>(runtime.interposer, "slGetFeatureFunction");
++    generation.tokenFor = Export<PFun_slGetNewFrameToken>(runtime.interposer, "slGetNewFrameToken");
++    generation.setConstants = Export<PFun_slSetConstants>(runtime.interposer, "slSetConstants");
++    generation.setTags = Export<PFun_slSetTagForFrame>(runtime.interposer, "slSetTagForFrame");
++    if (!getFunction || !generation.tokenFor || !generation.setConstants || !generation.setTags) {
++        Report("missing frame generation exports; keeping interpolation off");
++        generation.failed.store(true, std::memory_order_relaxed);
++        return false;
++    }
++    const auto bind = [&](sl::Feature feature, const char* name, auto*& entry) {
++        void* pointer = nullptr;
++        const auto result = getFunction(feature, name, pointer);
++        if (result != sl::Result::eOk || !pointer) {
++            ReportFailure(name, result);
++            return false;
++        }
++        entry = reinterpret_cast<std::remove_reference_t<decltype(entry)>>(pointer);
++        return true;
++    };
++    if (!bind(sl::kFeatureDLSS_G, "slDLSSGSetOptions", generation.setOptions) ||
++        !bind(sl::kFeatureDLSS_G, "slDLSSGGetState", generation.getState) ||
++        !bind(sl::kFeatureReflex, "slReflexSetOptions", generation.setReflex) ||
++        !bind(sl::kFeatureReflex, "slReflexSleep", generation.reflexSleep) ||
++        !bind(sl::kFeaturePCL, "slPCLSetMarker", generation.marker)) {
++        if (++generation.bindAttempts >= 8) {
++            generation.failed.store(true, std::memory_order_relaxed);
++        }
++        return false;
++    }
++    if (!TagDryRun()) {
++        sl::ReflexOptions reflex {};
++        reflex.mode = sl::ReflexMode::eLowLatency;
++        if (const auto result = generation.setReflex(reflex); result != sl::Result::eOk) {
++            ReportFailure("slReflexSetOptions", result);
++            generation.failed.store(true, std::memory_order_relaxed);
++            return false;
++        }
++    }
++    generation.ready = true;
++    std::fprintf(stderr, "[playroom-fg] presentation API ready, mode=%s\n",
++                 TagDryRun() ? "validation without generation" : "presentation");
++    return true;
++}
++
++sl::DLSSGOptions Options(const FrameFormat& format, uint32_t generated) {
++    sl::DLSSGOptions options {};
++    options.mode = generated ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
++    options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
++    options.numFramesToGenerate = std::max(1u, generated);
++    options.numBackBuffers = format.imageCount;
++    options.mvecDepthWidth = format.render.width;
++    options.mvecDepthHeight = format.render.height;
++    options.colorWidth = format.output.width;
++    options.colorHeight = format.output.height;
++    options.mvecBufferFormat = VK_FORMAT_R16G16_SFLOAT;
++    options.depthBufferFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
++    options.colorBufferFormat = static_cast<uint32_t>(format.color);
++    options.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
++    return options;
++}
++
++bool ApplyMode(const FrameFormat& format, uint32_t generated) {
++    if (generation.format == format && generation.active == generated) return true;
++    if (generated) {
++        sl::DLSSGState discarded {};
++        const auto result = generation.getState(viewport, discarded, nullptr);
++        if (result != sl::Result::eOk) {
++            ReportFailure("slDLSSGGetState(before enabling)", result);
++            return false;
++        }
++    }
++    const auto options = Options(format, generated);
++    if (const auto result = generation.setOptions(viewport, options); result != sl::Result::eOk) {
++        ReportFailure(generated ? "slDLSSGSetOptions(on)" : "slDLSSGSetOptions(off)", result);
++        return false;
++    }
++    if (generated != generation.active && generation.transitionsLogged < 8) {
++        ++generation.transitionsLogged;
++        if (generated) std::fprintf(stderr, "[playroom-fg] mode=%ux\n", generated + 1);
++        else std::fprintf(stderr, "[playroom-fg] mode=off\n");
++    }
++    generation.active = generated;
++    generation.format = format;
++    return true;
++}
++
++uint32_t SupportedGeneration(const FrameFormat& format) {
++    if (generation.supportedFrames) return *generation.supportedFrames;
++    sl::DLSSGState state {};
++    const auto options = Options(format, 0);
++    if (const auto result = generation.getState(viewport, state, &options); result != sl::Result::eOk) {
++        ReportFailure("slDLSSGGetState(preflight)", result);
++        return 0;
++    }
++    const auto requested = RequestedGeneration();
++    const auto available = std::min(format.output.width, format.output.height) >= state.minWidthOrHeight ?
++                               state.numFramesToGenerateMax : 0u;
++    const auto selected = std::min(available, requested);
++    generation.supportedFrames = selected;
++    if (selected) {
++        std::fprintf(stderr, "[playroom-fg] requested=%ux available=%ux selected=%ux\n",
++                     requested + 1, available + 1, selected + 1);
++    } else {
++        std::fprintf(stderr, "[playroom-fg] requested=%ux unavailable for %ux%u; mode=off\n",
++                     requested + 1, format.output.width, format.output.height);
++    }
++    return selected;
++}
++
++bool ValidImage(const PlayroomFgImage& input, vk::Format format, vk::Extent2D extent) {
++    const auto& image = input.image;
++    return image.image && input.view && image.format == format &&
++           image.state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
++           image.extent == vk::Extent3D {extent.width, extent.height, 1} &&
++           image.mip_levels == 1 && image.layers == 1 && image.samples == 1 &&
++           (image.usage & vk::ImageUsageFlagBits::eSampled);
++}
++
++sl::Resource TaggedImage(const PlayroomFgImage& input) {
++    const auto& image = input.image;
++    sl::Resource resource(sl::ResourceType::eTex2d, static_cast<VkImage>(image.image), nullptr,
++                          static_cast<VkImageView>(input.view), static_cast<uint32_t>(image.state.layout));
++    resource.width = image.extent.width;
++    resource.height = image.extent.height;
++    resource.nativeFormat = static_cast<uint32_t>(image.format);
++    resource.mipLevels = image.mip_levels;
++    resource.arrayLayers = image.layers;
++    resource.flags = static_cast<VkImageCreateFlags>(image.flags);
++    resource.usage = static_cast<VkImageUsageFlags>(image.usage);
++    return resource;
++}
++
++sl::Result TagInputs(const sl::FrameToken& token, const PlayroomFgFrame* frame) {
++    const auto lifetime = sl::ResourceLifecycle::eValidUntilPresent;
++    if (!frame) {
++        const sl::ResourceTag clear[] = {
++            {nullptr, sl::kBufferTypeDepth, lifetime},
++            {nullptr, sl::kBufferTypeMotionVectors, lifetime},
++        };
++        return generation.setTags(token, viewport, clear, static_cast<uint32_t>(std::size(clear)), nullptr);
++    }
++    auto depth = TaggedImage(frame->depth);
++    auto motion = TaggedImage(frame->motion);
++    const sl::Extent full {0, 0, frame->metadata.render_extent.width, frame->metadata.render_extent.height};
++    const sl::ResourceTag tags[] = {
++        {&depth, sl::kBufferTypeDepth, lifetime, &full},
++        {&motion, sl::kBufferTypeMotionVectors, lifetime, &full},
++    };
++    return generation.setTags(token, viewport, tags, static_cast<uint32_t>(std::size(tags)), nullptr);
++}
++
++std::filesystem::path PluginDirectory() {
++    if (const auto* overridePath = _wgetenv(L"PLAYROOM_STREAMLINE_DIR"); overridePath && *overridePath) {
++        return std::filesystem::path(overridePath);
++    }
++    std::array<wchar_t, 32768> filename{};
++    const DWORD size = GetModuleFileNameW(nullptr, filename.data(), static_cast<DWORD>(filename.size()));
++    if (!size || size >= filename.size()) return {};
++    return std::filesystem::path(filename.data()).parent_path() / L"streamline";
++}
++
++void LogNvidia(sl::LogType type, const char* message) {
++    if (type != sl::LogType::eInfo && message) {
++        std::fprintf(stderr, "[playroom-fg] NVIDIA: %s\n", message);
++    }
++}
++
++}
++
++PFN_vkGetInstanceProcAddr Initialize() {
++    if (RequestedGeneration() == 0) return nullptr;
++
++    const auto directory = PluginDirectory();
++    if (!directory.is_absolute()) {
++        Report("an absolute path to Streamline 2.14.1 is required; keeping the system loader");
++        return nullptr;
++    }
++    constexpr const wchar_t* requiredDlls[] = {
++        L"sl.interposer.dll", L"sl.common.dll", L"sl.dlss_g.dll", L"sl.pcl.dll",
++        L"sl.reflex.dll", L"nvngx_dlssg.dll", L"NvLowLatencyVk.dll",
++    };
++    for (const auto* dll : requiredDlls) {
++        if (!VerifyNvidiaSignature(directory / dll)) {
++            std::fprintf(stderr, "[playroom-fg] missing or untrusted NVIDIA signature for %ls; "
++                                 "keeping the system loader\n", dll);
++            return nullptr;
++        }
++    }
++
++    const auto path = directory / L"sl.interposer.dll";
++    auto module = LoadLibraryExW(path.c_str(), nullptr,
++                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (!module) {
++        Report("could not load the verified interposer; keeping the system loader");
++        return nullptr;
++    }
++    const auto init = Export<PFun_slInit>(module, "slInit");
++    const auto shutdown = Export<PFun_slShutdown>(module, "slShutdown");
++    const auto requirements = Export<PFun_slGetFeatureRequirements>(module, "slGetFeatureRequirements");
++    const auto supported = Export<PFun_slIsFeatureSupported>(module, "slIsFeatureSupported");
++    const auto loaded = Export<PFun_slIsFeatureLoaded>(module, "slIsFeatureLoaded");
++    const auto loader = Export<std::remove_pointer_t<PFN_vkGetInstanceProcAddr>>(module, "vkGetInstanceProcAddr");
++    if (!init || !shutdown || !requirements || !supported || !loaded || !loader) {
++        FreeLibrary(module);
++        Report("interposer exports do not match the SDK; keeping the system loader");
++        return nullptr;
++    }
++
++    runtime.pluginPath = directory.wstring();
++    static const wchar_t* pluginPaths[] = {runtime.pluginPath.c_str()};
++    static constexpr sl::Feature features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
++    sl::Preferences preferences{};
++    preferences.pathsToPlugins = pluginPaths;
++    preferences.numPathsToPlugins = 1;
++    preferences.logMessageCallback = LogNvidia;
++    preferences.flags = sl::PreferenceFlags::eDisableCLStateTracking |
++                        sl::PreferenceFlags::eUseFrameBasedResourceTagging;
++    preferences.featuresToLoad = features;
++    preferences.numFeaturesToLoad = static_cast<uint32_t>(std::size(features));
++    preferences.engine = sl::EngineType::eCustom;
++    preferences.engineVersion = "1.0";
++    preferences.projectId = "8dbc07bd-13db-4335-8f4c-05a93331f3cf";
++    preferences.renderAPI = sl::RenderAPI::eVulkan;
++    const auto initResult = init(preferences, sl::kSDKVersion);
++    if (initResult != sl::Result::eOk) {
++        std::fprintf(stderr, "[playroom-fg] slInit=%d; keeping the system loader\n", static_cast<int>(initResult));
++        FreeLibrary(module);
++        return nullptr;
++    }
++    sl::FeatureRequirements needed{};
++    const auto needResult = requirements(sl::kFeatureDLSS_G, needed);
++    if (needResult != sl::Result::eOk || !(needed.flags & sl::FeatureRequirementFlags::eVulkanSupported)) {
++        std::fprintf(stderr, "[playroom-fg] DLSS-G Vulkan requirements=%d; keeping the system loader\n",
++                     static_cast<int>(needResult));
++        shutdown();
++        FreeLibrary(module);
++        return nullptr;
++    }
++
++    const auto utf8 = path.u8string();
++    runtime.loaderPath.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
++    runtime.loader = loader;
++    runtime.interposer = module;
++    runtime.shutdown = shutdown;
++    runtime.supported = supported;
++    runtime.loaded = loaded;
++    std::fprintf(stderr, "[playroom-fg] selected the verified Streamline 2.14.1 Vulkan loader; "
++                         "DLSS-G queues graphics=%u compute=%u optical-flow=%u; generation remains off\n",
++                 needed.vkNumGraphicsQueuesRequired, needed.vkNumComputeQueuesRequired,
++                 needed.vkNumOpticalFlowQueuesRequired);
++    return loader;
++}
++
++const char* LoaderPath(PFN_vkGetInstanceProcAddr* expected) {
++    if (expected) *expected = runtime.loader;
++    return runtime.loader ? runtime.loaderPath.c_str() : nullptr;
++}
++
++void ReportAdapter(VkPhysicalDevice device) {
++    if (!runtime.loader || !device) return;
++    sl::AdapterInfo adapter{};
++    adapter.vkPhysicalDevice = device;
++    bool adapterReady = true;
++    for (const auto feature : {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL}) {
++        bool loaded = false;
++        const auto supportResult = runtime.supported(feature, adapter);
++        const auto loadResult = runtime.loaded(feature, loaded);
++        adapterReady &= supportResult == sl::Result::eOk && loadResult == sl::Result::eOk && loaded;
++        std::fprintf(stderr, "[playroom-fg] feature=%u support=%d load_query=%d loaded=%d\n",
++                     feature, static_cast<int>(supportResult), static_cast<int>(loadResult), loaded);
++    }
++    if ((RequestedGeneration() != 0) && adapterReady) {
++        char title[16] {};
++        char version[16] {};
++        adapterReady = Loader::SystemContentParamSfoGetString("TITLE_ID", title, sizeof(title)) &&
++                       Loader::SystemContentParamSfoGetString("APP_VER", version, sizeof(version)) &&
++                       std::string_view(title) == "PPSA01325" && std::string_view(version) == "01.905.000";
++        if (!adapterReady) Report("frame generation requires PPSA01325 version 01.905.000");
++    }
++    generation.adapterReady.store(adapterReady, std::memory_order_release);
++}
++
++bool WantsFrameGeneration() noexcept {
++    return RequestedGeneration() != 0 && generation.adapterReady.load(std::memory_order_acquire) &&
++           !generation.failed.load(std::memory_order_relaxed);
++}
++
++void ResetFrameGeneration() noexcept {
++    generation.camera.reset();
++    if (generation.active && generation.format && !ApplyMode(*generation.format, false)) {
++        generation.failed.store(true, std::memory_order_relaxed);
++    }
++}
++
++bool BeforePresent(const PlayroomFgFrame& frame, const PlayroomFgSwapchainInfo& swapchain) noexcept {
++    const auto render = frame.metadata.render_extent;
++    if (!WantsFrameGeneration() || (!swapchain.focused && !TagDryRun()) ||
++        !frame.valid || frame.producer_tick == 0 || render.width == 0 || render.height == 0 ||
++        swapchain.extent.width == 0 || swapchain.extent.height == 0 || swapchain.image_count < 2 ||
++        swapchain.format == vk::Format::eUndefined ||
++        !ValidImage(frame.motion, vk::Format::eR16G16Sfloat, render) ||
++        !ValidImage(frame.depth, vk::Format::eD32SfloatS8Uint, render) || !BindFrameGeneration()) {
++        ResetFrameGeneration();
++        return false;
++    }
++
++    const FrameFormat format {swapchain.extent, render, swapchain.format, swapchain.image_count};
++    if (generation.format != format) {
++        ResetFrameGeneration();
++        generation.supportedFrames.reset();
++        if (generation.active || !ApplyMode(format, false)) return false;
++    }
++    sl::Constants constants {};
++    const auto camera = SetCameraConstants(frame.metadata, generation.camera, constants);
++    if (!camera || constants.reset == sl::Boolean::eTrue) {
++        ResetFrameGeneration();
++        if (generation.active) return false;
++        if (!camera) {
++            ReportFailure("validate camera constants", sl::Result::eErrorInvalidParameter);
++            return false;
++        }
++    }
++
++    sl::FrameToken* token = nullptr;
++    const auto index = ++generation.frameIndex;
++    if (const auto result = generation.tokenFor(token, &index); result != sl::Result::eOk || !token) {
++        ReportFailure("slGetNewFrameToken", result);
++        ResetFrameGeneration();
++        return false;
++    }
++    const auto cancel = [&](const char* stage, sl::Result result) {
++        ReportFailure(stage, result);
++        TagInputs(*token, nullptr);
++        ResetFrameGeneration();
++        return false;
++    };
++    if (const auto result = generation.setConstants(constants, *token, viewport); result != sl::Result::eOk) {
++        return cancel("slSetConstants", result);
++    }
++    if (const auto result = TagInputs(*token, &frame); result != sl::Result::eOk) {
++        return cancel("slSetTagForFrame", result);
++    }
++    const auto generated = SupportedGeneration(format);
++    if (!TagDryRun()) {
++        if (const auto result = generation.reflexSleep(*token); result != sl::Result::eOk) {
++            return cancel("slReflexSleep", result);
++        }
++        if (constants.reset != sl::Boolean::eTrue && generated != 0 && !ApplyMode(format, generated)) {
++            return cancel("configure frame generation", sl::Result::eErrorInvalidState);
++        }
++    }
++    if (const auto result = generation.marker(sl::PCLMarker::ePresentStart, *token);
++        result != sl::Result::eOk) {
++        return cancel("slPCLSetMarker(PresentStart)", result);
++    }
++    generation.token = token;
++    generation.camera = camera;
++    if (++generation.taggedFrames <= 4) {
++        std::fprintf(stderr, "[playroom-fg] tagged draw_flip=%" PRIu64 " token=%u reset=%d mode=%s "
++                             "near=%.5f far=%.2f stream_jitter=(%.3f,%.3f)\n",
++                     frame.metadata.draw_flip, index, constants.reset == sl::Boolean::eTrue,
++                     generation.active ? "on" : "off", constants.cameraNear, constants.cameraFar,
++                     constants.jitterOffset.x, constants.jitterOffset.y);
++    }
++    return true;
++}
++
++PlayroomFgLease AfterPresent(bool presented) noexcept {
++    if (!generation.token) return {};
++    const auto result = generation.marker(sl::PCLMarker::ePresentEnd, *generation.token);
++    generation.token = nullptr;
++    if (result != sl::Result::eOk) ReportFailure("slPCLSetMarker(PresentEnd)", result);
++    if (presented) ++generation.successfulPresents;
++    PlayroomFgLease lease {};
++    if (generation.active) {
++        sl::DLSSGState state {};
++        const auto status = generation.getState(viewport, state, nullptr);
++        if (status == sl::Result::eOk) {
++            lease = {vk::Semaphore(static_cast<VkSemaphore>(state.inputsProcessingCompletionFence)),
++                     state.lastPresentInputsProcessingCompletionFenceValue};
++            generation.displayedFrames += state.numFramesActuallyPresented;
++            if (presented) ++generation.activePresents;
++            if (presented && generation.periodicReports < 8 &&
++                (generation.activePresents == 1 || generation.activePresents % 120 == 0)) {
++                ++generation.periodicReports;
++                std::fprintf(stderr, "[playroom-fg] status=0x%x SDK-presented=%" PRIu64
++                                     " generated-mode-source-presents=%" PRIu64 " tagged-source-presents=%u lease=%d\n",
++                             static_cast<unsigned>(state.status), generation.displayedFrames,
++                             generation.activePresents, generation.successfulPresents,
++                             static_cast<int>(lease.semaphore != nullptr));
++            }
++            if (state.status != sl::DLSSGStatus::eOk) {
++                if (generation.statusErrorsLogged < 8) {
++                    ++generation.statusErrorsLogged;
++                    std::fprintf(stderr, "[playroom-fg] resetting after DLSS-G status=0x%x\n",
++                                 static_cast<unsigned>(state.status));
++                }
++                ResetFrameGeneration();
++            }
++        } else {
++            ReportFailure("slDLSSGGetState(post-present)", status);
++            generation.failed.store(true, std::memory_order_relaxed);
++            ResetFrameGeneration();
++        }
++    }
++    if (!presented || result != sl::Result::eOk) ResetFrameGeneration();
++    return lease;
++}
++
++void Shutdown() {
++    if (!runtime.shutdown) return;
++    generation.adapterReady.store(false, std::memory_order_release);
++    ResetFrameGeneration();
++    const auto result = runtime.shutdown();
++    runtime.shutdown = nullptr;
++    std::fprintf(stderr, "[playroom-fg] slShutdown=%d\n", static_cast<int>(result));
++}
++
++}
++
++#endif
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.hpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.hpp
+new file mode 100644
+index 0000000000..5c1cbf368f
+--- /dev/null
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include <vulkan/vulkan_core.h>
++
++namespace Libs::Graphics {
++struct PlayroomFgFrame;
++struct PlayroomFgSwapchainInfo;
++struct PlayroomFgLease;
++}
++
++namespace KytyShim::StreamlineRuntime {
++
++PFN_vkGetInstanceProcAddr Initialize();
++const char* LoaderPath(PFN_vkGetInstanceProcAddr* expected);
++void ReportAdapter(VkPhysicalDevice device);
++[[nodiscard]] bool WantsFrameGeneration() noexcept;
++[[nodiscard]] bool BeforePresent(const Libs::Graphics::PlayroomFgFrame& frame,
++                                 const Libs::Graphics::PlayroomFgSwapchainInfo& swapchain) noexcept;
++[[nodiscard]] Libs::Graphics::PlayroomFgLease AfterPresent(bool presented) noexcept;
++void ResetFrameGeneration() noexcept;
++void Shutdown();
++
++}
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+index ca540ddfb7..3e30f8630f 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+@@ -26,6 +26,9 @@
+ #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+ #include "prx/libSceAgcDriver/KytyShim/src/CompileNotice.hpp"
+ #include "prx/libSceAgcDriver/KytyShim/src/Replay.hpp"
++#if defined(ANYPS5_STREAMLINE_PROBE)
++#include "prx/libSceAgcDriver/KytyShim/src/StreamlineRuntime.hpp"
++#endif
+ #include "prx/libc/include/RunReport.hpp"
+ #include "prx/libc/include/Shutdown.hpp"
+ 
+@@ -75,6 +78,8 @@ namespace {
+ 
+ constexpr std::array<std::array<float, 4>, AgcDriver::OverlayColorCount> OverlayBasePalette{{{0.0f, 0.0f, 0.0f, 0.6f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.35f, 0.8f, 0.35f, 1.0f}, {0.06f, 0.07f, 0.09f, 0.94f}, {0.22f, 0.24f, 0.29f, 1.0f}, {1.0f, 0.78f, 0.2f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};
+ 
++constexpr std::uint32_t MainVideoOutHandle = 1;
++
+ struct PendingFlip {
+     std::shared_ptr<AgcDriver::IFlipRequest> request;
+     std::uint32_t handle = 0;
+@@ -186,6 +191,11 @@ PFN_vkGetInstanceProcAddr LoaderGetInstanceProcAddr() {
+     static const PFN_vkGetInstanceProcAddr proc = [] {
+         const LoaderLock lock;
+ #ifdef _WIN32
++#if defined(ANYPS5_STREAMLINE_PROBE)
++        if (!KytyShim::Replay::Tracking()) {
++            if (const auto loader = KytyShim::StreamlineRuntime::Initialize()) return loader;
++        }
++#endif
+         const HMODULE library = LoadLibraryW(L"vulkan-1.dll");
+         if (library == nullptr) EXIT("kyty presentation: cannot load vulkan-1.dll: error %lu\n", static_cast<unsigned long>(GetLastError()));
+         const auto found = reinterpret_cast<PFN_vkGetInstanceProcAddr>(reinterpret_cast<void*>(GetProcAddress(library, "vkGetInstanceProcAddr")));
+@@ -350,7 +360,8 @@ void PrepareSource(PendingFlip& flip, Libs::Graphics::Presenter& presenter, Libs
+     flip.source = flip.request->Source();
+     if (!flip.source.has_value()) return;
+     const auto info = DisplayImageInfo(*flip.source);
+-    flip.frame = &presenter.PrepareFrame(buffer, info, flip.source->pixelFormat, false);
++    flip.frame = &presenter.PrepareFrame(buffer, info, flip.source->pixelFormat, false,
++                                         flip.handle == MainVideoOutHandle);
+ #if !defined(ANYPS5_KYTY_DLL)
+     if (auto* recorder = AgcDriver::FrameRecorder::Active()) recorder->PresentBuffer(*flip.source);
+ #endif
+@@ -465,6 +476,12 @@ void RepeatWhenIdle(bool (*flipReady)(void*), void* readyContext) noexcept {
+ 
+ }
+ 
++#if defined(ANYPS5_STREAMLINE_PROBE)
++extern "C" const char* AgcDriverStreamlineLoaderPath_nid_postfix(PFN_vkGetInstanceProcAddr* expected) {
++    return KytyShim::StreamlineRuntime::LoaderPath(expected);
++}
++#endif
++
+ namespace Libs::VideoOut {
+ 
+ struct VideoOutDriver::Impl {
+@@ -511,6 +528,7 @@ void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& b
+             if (found == state.flips.end()) throw std::runtime_error("flip preparation for an unknown request " + std::to_string(request_id));
+             if (found->second.frame != nullptr || found->second.source.has_value()) throw std::runtime_error("flip request " + std::to_string(request_id) + " prepared twice");
+             pending.request = found->second.request;
++            pending.handle = found->second.handle;
+         }
+         KytyShim::Present::PrepareSource(pending, State().presenter, buffer);
+         std::lock_guard lock(state.mutex);
+@@ -600,7 +618,22 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
+     host->host_get_instance_proc_addr = KytyShim::Present::LoadVulkanLoader();
+     host->host_extensions = KytyShim::Present::SurfaceInstanceExtensions(host->host_get_instance_proc_addr);
+     host->host_create_surface = &KytyShim::Present::CreateHostSurface;
++#if defined(ANYPS5_STREAMLINE_PROBE)
++    host->playroom_fg = {
++        .wants_capture = &KytyShim::StreamlineRuntime::WantsFrameGeneration,
++        .before_present = &KytyShim::StreamlineRuntime::BeforePresent,
++        .after_present = &KytyShim::StreamlineRuntime::AfterPresent,
++        .reset = &KytyShim::StreamlineRuntime::ResetFrameGeneration,
++    };
++    if (KytyShim::StreamlineRuntime::LoaderPath(nullptr)) {
++        host->permit_present_fences = false;
++        std::fprintf(stderr, "[streamline-probe] using swapchain presentation without maintenance1 fences\n");
++    }
++#endif
+     host->CreateVulkan();
++#if defined(ANYPS5_STREAMLINE_PROBE)
++    KytyShim::StreamlineRuntime::ReportAdapter(static_cast<VkPhysicalDevice>(host->graphic_ctx.physical_device));
++#endif
+     auto& presenter = *host->presenter;
+     std::lock_guard lock(state.mutex);
+     state.window = std::move(host);
+@@ -616,6 +649,12 @@ void WindowShutdown() {
+         window = std::move(state.window);
+         state.windowHandle = nullptr;
+     }
++#if defined(ANYPS5_STREAMLINE_PROBE)
++    if (window && KytyShim::StreamlineRuntime::LoaderPath(nullptr)) {
++        window->presenter.reset();
++        KytyShim::StreamlineRuntime::Shutdown();
++    }
++#endif
+ }
+ 
+ struct SystemOverlay::Impl {
+@@ -767,6 +806,7 @@ extern "C" void AgcDriverAttachWindow_nid_postfix(const AgcDriver::PresentationW
+     }
+     host->window = static_cast<SDL_Window*>(window.context);
+     host->host_context = window.context;
++    host->host_native_window = window.native_window;
+     host->RecreateSurface();
+     vk::Bool32 supported = VK_FALSE;
+     if (host->graphic_ctx.physical_device.getSurfaceSupportKHR(host->graphic_ctx.queue_family, host->surface, &supported) != vk::Result::eSuccess || supported != VK_TRUE) throw std::runtime_error("kyty presentation: the Vulkan queue the Kyty renderer selected cannot present to this window");
+diff --git a/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp b/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+index 84390f2914..893e057133 100644
+--- a/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
++++ b/core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp
+@@ -3,6 +3,9 @@
+ #include "prx/libSceVideoOut/include/WindowTitleUpdate.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
++#if defined(ANYPS5_STREAMLINE_PROBE)
++#include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
++#endif
+ #include "prx/libSceMouse/include/MouseState.hpp"
+ #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+ #include "Decoder/Png.hpp"
+@@ -119,8 +122,18 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
+     if (unrecognizedFullscreen) std::fprintf(stderr, "%s\n", HostFullscreenWarning(fullscreenSetting).c_str());
+     const auto title = GetAppTitle_nid_postfix();
+     AgcDriverLockVulkanLoader_nid_postfix();
++#if defined(ANYPS5_STREAMLINE_PROBE)
++    const auto* streamlineLoader = AgcDriverStreamlineLoaderPath_nid_postfix(nullptr);
++    if (streamlineLoader && SDL_Vulkan_LoadLibrary(streamlineLoader) != 0) {
++        AgcDriverUnlockVulkanLoader_nid_postfix();
++        throw std::runtime_error(std::string("DisplayWindow: could not open the selected Streamline loader: ") + SDL_GetError());
++    }
++#endif
+     const auto fullscreenFlag = fullscreenMode == HostFullscreenMode::Borderless ? static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP) : 0u;
+     window = SDL_CreateWindow(title.value, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), static_cast<int>(initialSize.width), static_cast<int>(initialSize.height), SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | fullscreenFlag);
++#if defined(ANYPS5_STREAMLINE_PROBE)
++    if (streamlineLoader) SDL_Vulkan_UnloadLibrary();
++#endif
+     AgcDriverUnlockVulkanLoader_nid_postfix();
+     require(window != nullptr, SDL_GetError());
+     SDL_SetWindowMinimumSize(window, static_cast<int>(DisplayWindowMinimumWidth), static_cast<int>(DisplayWindowMinimumHeight));
+diff --git a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+index 7178498e80..edd97be662 100644
+--- a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
++++ b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+@@ -14,6 +14,9 @@
+ 
+ #include "SDL.h"
+ #include "SDL_vulkan.h"
++#if defined(ANYPS5_KYTY) && defined(_WIN32)
++#include "SDL_syswm.h"
++#endif
+ #include "prx/libc/include/HostThread.hpp"
+ #include "prx/libSceVideoOut/include/MainThread.hpp"
+ #include "prx/libSceVideoOut/include/PadInput.hpp"
+@@ -129,8 +132,30 @@ std::vector<const char*> windowExtensions(SDL_Window* window) {
+     });
+ }
+ 
++void* nativeWindowHandle(SDL_Window* window) {
++#if defined(ANYPS5_KYTY) && defined(_WIN32)
++    return OnMainThread([&]() -> void* {
++        SDL_SysWMinfo info{};
++        SDL_VERSION(&info.version);
++        if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_WINDOWS) return nullptr;
++        return info.info.win.window;
++    });
++#else
++    (void)window;
++    return nullptr;
++#endif
++}
++
+ VkSurfaceKHR createWindowSurface(void* context, VkInstance instance) {
+     return OnMainThread([&] {
++#if defined(ANYPS5_STREAMLINE_PROBE)
++        PFN_vkGetInstanceProcAddr expected = nullptr;
++        if (AgcDriverStreamlineLoaderPath_nid_postfix(&expected)) {
++            const auto actual = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
++            require(actual == expected, "SDL2 and AnyKyty chose different Vulkan loaders");
++            std::fprintf(stderr, "[streamline-probe] SDL2 and AnyKyty use the same Vulkan loader\n");
++        }
++#endif
+         VkSurfaceKHR surface = VK_NULL_HANDLE;
+         if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(context), instance, &surface)) throw std::runtime_error(std::string("SDL_Vulkan_CreateSurface failed: ") + SDL_GetError());
+         return surface;
+@@ -856,7 +881,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
+         const auto extensions = windowExtensions(window.Handle());
+         AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr, &idle, nullptr, [] {
+             return AgcDriver::FrameTiming::Clock::now() - lastMainFlip < std::chrono::milliseconds(300);
+-        }});
++        }, nativeWindowHandle(window.Handle())});
+         hdrGeneration = AgcDriver::CurrentHostHdr().generation;
+     } catch (...) {
+         hdrProbe.Release();

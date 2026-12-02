@@ -1,0 +1,987 @@
+Subject: Fix DualSense speaker audio and controller reconnects
+
+Initialize the Windows SDL controller subsystem on the thread that pumps
+its device notifications. Reconcile attached devices and follow the most
+recently connected or used controller, keeping explicit serial assignments.
+
+Select the integrated speaker for a wired DualSense. For Bluetooth, feed
+AudioOut2 controller-speaker PCM to the existing haptics worker and send
+both streams in the same HID report using bundled Opus. Preserve the main
+audio fallback when no controller speaker route is available.
+
+KytyPS5 wired speaker and Bluetooth reports:
+https://github.com/KytyPS5/KytyPS5/commit/22ff4693c568a772164e3e2a232f14b87cfc4bbd
+https://github.com/KytyPS5/KytyPS5/pull/969
+AstroHybrid speaker activation and player selection:
+https://github.com/imnotsharingmyname/pcportastrobot/releases/tag/v1.0.8
+
+diff --git a/core/libs/prx/libSceAudioOut/CMakeLists.txt b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+index 663d64c6b62bf9de63997bfc8734b65e45a0a7ea..3b4cabb30c8bdcdbd44366d3d1de249e75fb74dc 100644
+--- a/core/libs/prx/libSceAudioOut/CMakeLists.txt
++++ b/core/libs/prx/libSceAudioOut/CMakeLists.txt
+@@ -297,7 +297,7 @@ if(BUILD_TESTING)
+ 
+     add_test_executable(audio_out2_port_layouts_tests tests/AudioOut2PortLayouts.cpp)
+     target_include_directories(audio_out2_port_layouts_tests PRIVATE ${LIBS_INCLUDE_DIR})
+-    target_link_libraries(audio_out2_port_layouts_tests PRIVATE libSceAudioOut libc)
++    target_link_libraries(audio_out2_port_layouts_tests PRIVATE libSceAudioOut libScePad libc)
+     configure_windows_unwind(audio_out2_port_layouts_tests)
+     add_test(NAME audio_out2_port_layouts COMMAND audio_out2_port_layouts_tests)
+     if(WIN32)
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+index c99b0d81ee78a0fd75cce6d2050e08faee6b309b..bfdd4d2145ebc7ffbcfbd2375d23f229f8618a9e 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp
+@@ -220,6 +220,11 @@ static void ClosePadDevice(AudioOut2Context& context) {
+ }
+ 
+ static void UpdatePadDevice(AudioOut2Context& context, Clock::time_point now) {
++    if (PadSpeakerStreamOpen_nid_postfix()) {
++        ClosePadDevice(context);
++        context.nextPadProbe = now;
++        return;
++    }
+     if (context.padDevice != 0 && SDL_GetAudioDeviceStatus(context.padDevice) == SDL_AUDIO_STOPPED) {
+         APS5_LOG_CHARS_OUT("AudioOut2: the controller sound card went away; speaker audio falls back to the main mix, haptic audio stays muted");
+         ClosePadDevice(context);
+diff --git a/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp b/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
+index a12e094e419274f2ff48ce4cfb50dc9e591e58b9..8d8608515657b506c39f8d937fc39cd69c19481b 100644
+--- a/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
++++ b/core/libs/prx/libSceAudioOut/src/AudioOut2Port.cpp
+@@ -17,6 +17,7 @@
+ #include "AudioOut2Internal.hpp"
+ #include "AudioOut2PadMix.hpp"
+ #include "AudioOutShutdown.hpp"
++#include "prx/libScePad/include/PadState.hpp"
+ 
+ static constexpr std::uint16_t OUTPUT_MAIN = 1;
+ static constexpr std::int16_t VOLUME_MAX = 127;
+@@ -137,21 +138,39 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
+ }
+ 
+ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2Grain& grain, float* out, float* padOut, std::uint32_t frames) {
+-    std::lock_guard lock(g_portsLock);
++    const bool bluetoothSpeaker = padOut != nullptr && context.padDevice == 0 && PadSpeakerStreamOpen_nid_postfix();
++    bool hasBluetoothSpeakerFrames = false;
+     std::uint32_t mixed = 0;
+-    for (const auto& captured : grain) {
+-        const auto index = captured.index;
+-        const auto generation = captured.generation;
+-        const void* data = captured.pcm.empty() ? captured.data : captured.pcm.data();
+-        if (index >= g_ports.size()) continue;
+-        const auto& port = g_ports[index];
+-        if (!port.used || port.generation != generation || port.context != &context || port.channels == 0) continue;
+-        const auto route = AudioOut2RouteForPort(port.type, port.channels);
+-        const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
+-        if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
+-        else if (context.padDevice == 0 && route == AudioOut2Route::PadSpeaker) AccumulatePort(port, data, out, frames, volume, context.padSpeakerFallbackGain);
+-        else if (padOut != nullptr) AccumulatePadPort(port, data, route, padOut, frames, volume);
+-        mixed++;
++    {
++        std::lock_guard lock(g_portsLock);
++        for (const auto& captured : grain) {
++            const auto index = captured.index;
++            const auto generation = captured.generation;
++            const void* data = captured.pcm.empty() ? captured.data : captured.pcm.data();
++            if (index >= g_ports.size()) continue;
++            const auto& port = g_ports[index];
++            if (!port.used || port.generation != generation || port.context != &context || port.channels == 0) continue;
++            const auto route = AudioOut2RouteForPort(port.type, port.channels);
++            const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
++            if (route == AudioOut2Route::Main) {
++                AccumulatePort(port, data, out, frames, volume, 1.0f);
++            } else if (context.padDevice == 0 && route == AudioOut2Route::PadSpeaker && !bluetoothSpeaker) {
++                AccumulatePort(port, data, out, frames, volume, context.padSpeakerFallbackGain);
++            } else if (padOut != nullptr) {
++                AccumulatePadPort(port, data, route, padOut, frames, volume);
++                hasBluetoothSpeakerFrames |= bluetoothSpeaker && route == AudioOut2Route::PadSpeaker;
++            }
++            mixed++;
++        }
++    }
++    if (hasBluetoothSpeakerFrames &&
++        !PadSubmitSpeakerFrames_nid_postfix(padOut + AUDIO_OUT2_PAD_SPEAKER_LEFT, padOut + AUDIO_OUT2_PAD_SPEAKER_RIGHT, AUDIO_OUT2_PAD_CHANNELS, frames)) {
++        for (std::uint32_t frame = 0; frame < frames; ++frame) {
++            const auto padFrame = static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS;
++            const auto outputFrame = static_cast<std::size_t>(frame) * AUDIO_OUT2_OUTPUT_CHANNELS;
++            out[outputFrame] += padOut[padFrame + AUDIO_OUT2_PAD_SPEAKER_LEFT] * context.padSpeakerFallbackGain;
++            out[outputFrame + 1] += padOut[padFrame + AUDIO_OUT2_PAD_SPEAKER_RIGHT] * context.padSpeakerFallbackGain;
++        }
+     }
+     return mixed;
+ }
+diff --git a/core/libs/prx/libSceAudioOut/tests/AudioOut2PortLayouts.cpp b/core/libs/prx/libSceAudioOut/tests/AudioOut2PortLayouts.cpp
+index fe726750f92ef3d7145e692a07fafac13a147c39..b8a19554a965f4e382aa19d644c40911bfb7d41d 100644
+--- a/core/libs/prx/libSceAudioOut/tests/AudioOut2PortLayouts.cpp
++++ b/core/libs/prx/libSceAudioOut/tests/AudioOut2PortLayouts.cpp
+@@ -1,5 +1,6 @@
+ #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+ #include "prx/libSceAudioOut/src/AudioOut2PadMix.hpp"
++#include "prx/libScePad/include/PadState.hpp"
+ #include "SceTypes.hpp"
+ 
+ #include <cerrno>
+@@ -305,6 +306,24 @@ void TestPadPortsWithoutPadDevice() {
+     Require(Play({{portTypePadVibration, Format(stereo.channels, formatFloat), vibration.data(), unity}}).empty());
+ }
+ 
++void TestPadSpeakerBluetoothRouting() {
++    const auto speaker = FloatGrain(stereo.channels);
++    const auto volume = Volume(stereo.channels);
++    PadSetSpeakerStreamOpen_nid_postfix(true);
++    const auto played = Play({{portTypePadSpeaker, Format(stereo.channels, formatFloat), speaker.data(), volume}});
++    Require(played.empty());
++
++    std::vector<float> captured(grain * 2, 1.0f);
++    Require(PadSpeakerQueuedFrames_nid_postfix() == grain);
++    Require(PadTakeSpeakerFrames_nid_postfix(captured.data(), static_cast<std::uint32_t>(captured.size())) == grain);
++    for (std::uint32_t frame = 0; frame < grain; ++frame) {
++        const float expected = (speaker[frame * 2] * volume[0] + speaker[frame * 2 + 1] * volume[1]) * 0.5f;
++        Require(std::fabs(captured[frame] - expected) <= tolerance);
++        Require(captured[grain + frame] == 0.0f);
++    }
++    PadSetSpeakerStreamOpen_nid_postfix(false);
++}
++
+ void TestPadSpeakerFallbackOverride() {
+     const auto speaker = FloatGrain(mono.channels);
+     SetEnvironment(AUDIO_PAD_SPEAKER_FALLBACK_ENV, "-15");
+@@ -416,6 +435,7 @@ int main() {
+     TestHeightChannels();
+     TestDroppedLfe();
+     TestPadPortsWithoutPadDevice();
++    TestPadSpeakerBluetoothRouting();
+     TestPadSpeakerFallbackOverride();
+     TestPadSpeakerFallbackReadOnce();
+     TestPadSpeakerFallbackMute();
+diff --git a/core/libs/prx/libScePad/include/ControllerAssignment.hpp b/core/libs/prx/libScePad/include/ControllerAssignment.hpp
+index 413f26b1e28bcef6e771b6206b089fca5b91507d..c3d8777c7dee54a0cfd672148796babb82408624 100644
+--- a/core/libs/prx/libScePad/include/ControllerAssignment.hpp
++++ b/core/libs/prx/libScePad/include/ControllerAssignment.hpp
+@@ -65,6 +65,13 @@ public:
+         connected[static_cast<std::size_t>(slot)].clear();
+     }
+ 
++    bool SwapUnconfiguredSlots(std::size_t first, std::size_t second) {
++        if (first >= configured.size() || second >= configured.size()) return false;
++        if (!configured[first].empty() || !configured[second].empty()) return false;
++        std::swap(connected[first], connected[second]);
++        return true;
++    }
++
+ private:
+     bool AlreadyConnected(std::string_view serial) const {
+         for (const auto& current : connected) {
+diff --git a/core/libs/prx/libScePad/include/PadSpeakerBuffer.hpp b/core/libs/prx/libScePad/include/PadSpeakerBuffer.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0dc8d166f5843cc8b0227cf28707485532ee41f5
+--- /dev/null
++++ b/core/libs/prx/libScePad/include/PadSpeakerBuffer.hpp
+@@ -0,0 +1,51 @@
++#ifndef CORE_LIBS_PRX_LIBSCEPAD_PADSPEAKERBUFFER_HPP
++#define CORE_LIBS_PRX_LIBSCEPAD_PADSPEAKERBUFFER_HPP
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++
++class PadSpeakerBuffer {
++public:
++    static constexpr std::size_t MaxFrames = 3072;
++
++    void Push(const float* left, const float* right, std::size_t stride, std::size_t count) {
++        const auto retained = std::min(count, MaxFrames);
++        const auto dropped = size + retained > MaxFrames ? size + retained - MaxFrames : 0;
++        head = (head + dropped) % MaxFrames;
++        size -= dropped;
++        for (std::size_t frame = 0; frame < retained; ++frame) {
++            const auto input = (count - retained + frame) * stride;
++            const float mono = 0.5f * Finite(left[input]) + 0.5f * Finite(right[input]);
++            samples[(head + size + frame) % MaxFrames] = std::clamp(mono, -1.0f, 1.0f);
++        }
++        size += retained;
++    }
++
++    std::size_t Take(float* mono, std::size_t count) {
++        count = std::min(count, size);
++        for (std::size_t frame = 0; frame < count; ++frame) {
++            mono[frame] = samples[(head + frame) % MaxFrames];
++        }
++        head = (head + count) % MaxFrames;
++        size -= count;
++        return count;
++    }
++
++    void Clear() {
++        head = 0;
++        size = 0;
++    }
++
++    std::size_t Frames() const { return size; }
++
++private:
++    static float Finite(float sample) { return std::isfinite(sample) ? sample : 0.0f; }
++
++    std::array<float, MaxFrames> samples{};
++    std::size_t head = 0;
++    std::size_t size = 0;
++};
++
++#endif
+diff --git a/core/libs/prx/libScePad/include/PadState.hpp b/core/libs/prx/libScePad/include/PadState.hpp
+index 7b63517d7cca553cd2895e58db603f8eca754bfc..94e19be7771889cf242f2bc7e2f2e2f67a67bc49 100644
+--- a/core/libs/prx/libScePad/include/PadState.hpp
++++ b/core/libs/prx/libScePad/include/PadState.hpp
+@@ -109,4 +109,11 @@ extern "C" bool PadHapticStreamOpen_nid_postfix();
+ extern "C" void PadSubmitHapticFrames_nid_postfix(const float* left, const float* right, std::size_t stride, std::uint32_t frames, std::uint32_t rate);
+ extern "C" bool PadWaitTakeHapticBlock_nid_postfix(std::int8_t* block, std::uint32_t timeoutMs);
+ 
++// Bluetooth speaker PCM is supplied at 48 kHz. A read zero-fills any missing frames.
++extern "C" void PadSetSpeakerStreamOpen_nid_postfix(bool open);
++extern "C" bool PadSpeakerStreamOpen_nid_postfix();
++extern "C" bool PadSubmitSpeakerFrames_nid_postfix(const float* left, const float* right, std::size_t stride, std::uint32_t frames);
++extern "C" std::uint32_t PadSpeakerQueuedFrames_nid_postfix();
++extern "C" std::uint32_t PadTakeSpeakerFrames_nid_postfix(float* mono, std::uint32_t frames);
++
+ #endif
+diff --git a/core/libs/prx/libScePad/src/PadState.cpp b/core/libs/prx/libScePad/src/PadState.cpp
+index b70b8a285c224553280a834828c628b4b185507a..11d2a3927068ec7d1a030f9897e4c03d345a646b 100644
+--- a/core/libs/prx/libScePad/src/PadState.cpp
++++ b/core/libs/prx/libScePad/src/PadState.cpp
+@@ -1,6 +1,7 @@
+ #include "prx/libScePad/include/PadState.hpp"
+ #include "prx/libScePad/include/PadAudioHapticQueue.hpp"
+ #include "prx/libScePad/include/PadHapticBuffer.hpp"
++#include "prx/libScePad/include/PadSpeakerBuffer.hpp"
+ #include "prx/libScePad/include/PadRumbleIntensity.hpp"
+ #include "prx/libScePad/include/Pad.hpp"
+ #include "prx/libScePad/include/InputCommandFile.hpp"
+@@ -32,6 +33,9 @@ namespace {
+     std::condition_variable hapticReady;
+     PadHapticBuffer haptics;
+     std::atomic<bool> hapticStreamOpen{false};
++    std::mutex speakerMutex;
++    PadSpeakerBuffer speaker;
++    std::atomic<bool> speakerStreamOpen{false};
+ 
+     struct QueuedInput {
+         PadInputState input;
+@@ -879,6 +883,40 @@ extern "C" bool PadWaitTakeHapticBlock_nid_postfix(std::int8_t* block, std::uint
+     return haptics.Take(std::span<std::int8_t, PadHapticBuffer::BlockFrames * 2>(block, PadHapticBuffer::BlockFrames * 2));
+ }
+ 
++extern "C" void PadSetSpeakerStreamOpen_nid_postfix(bool open) {
++    std::lock_guard lock(speakerMutex);
++    speaker.Clear();
++    speakerStreamOpen.store(open);
++}
++
++extern "C" bool PadSpeakerStreamOpen_nid_postfix() {
++    return speakerStreamOpen.load();
++}
++
++extern "C" bool PadSubmitSpeakerFrames_nid_postfix(const float* left, const float* right, std::size_t stride, std::uint32_t frames) {
++    if (left == nullptr || right == nullptr || stride == 0 || frames == 0 || !speakerStreamOpen.load()) return false;
++    std::unique_lock lock(speakerMutex, std::try_to_lock);
++    if (!lock || !speakerStreamOpen.load()) return false;
++    speaker.Push(left, right, stride, frames);
++    return true;
++}
++
++extern "C" std::uint32_t PadSpeakerQueuedFrames_nid_postfix() {
++    std::lock_guard lock(speakerMutex);
++    return static_cast<std::uint32_t>(speaker.Frames());
++}
++
++extern "C" std::uint32_t PadTakeSpeakerFrames_nid_postfix(float* mono, std::uint32_t frames) {
++    if (mono == nullptr || frames == 0) return 0;
++    std::uint32_t taken;
++    {
++        std::lock_guard lock(speakerMutex);
++        taken = static_cast<std::uint32_t>(speaker.Take(mono, frames));
++    }
++    std::fill(mono + taken, mono + frames, 0.0f);
++    return taken;
++}
++
+ extern "C" bool PadScriptActive_nid_postfix() {
+     return Script() != nullptr;
+ }
+diff --git a/core/libs/prx/libSceVideoOut/CMakeLists.txt b/core/libs/prx/libSceVideoOut/CMakeLists.txt
+index 63d65d5be43be3d963d91eec7fce1f3731d27d01..84df381f0df2692bb3cd3b56338be7258f0b7a92 100644
+--- a/core/libs/prx/libSceVideoOut/CMakeLists.txt
++++ b/core/libs/prx/libSceVideoOut/CMakeLists.txt
+@@ -34,7 +34,7 @@ else()
+     set(videoOutSdl SDL2-static)
+     set(videoOutSdlInclude)
+ endif()
+-target_link_libraries(libSceVideoOut PRIVATE libSceAgcDriver libScePad libSceUserService libSceMouse libSceKeyboard libSceIme libc libkernel libkernel_sys decoder_png ${videoOutSdl})
++target_link_libraries(libSceVideoOut PRIVATE libSceAgcDriver libScePad libSceUserService libSceMouse libSceKeyboard libSceIme libc libkernel libkernel_sys decoder_png ${videoOutSdl} opus)
+ if(WIN32)
+     target_link_libraries(libSceVideoOut PRIVATE comctl32 dxgi)
+ endif()
+diff --git a/core/libs/prx/libSceVideoOut/include/DualSenseBluetoothSpeaker.hpp b/core/libs/prx/libSceVideoOut/include/DualSenseBluetoothSpeaker.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..98ea27d1e04b4a0dedcf32be6d9cbda24b1500c2
+--- /dev/null
++++ b/core/libs/prx/libSceVideoOut/include/DualSenseBluetoothSpeaker.hpp
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Adapted from KytyPS5's DualSense Bluetooth audio and speaker routing (GPL-2.0-only):
++// https://github.com/biggsymobile-png/KytyPS5/blob/c1b93c0ca1fbc776a09456c0203aa5dde22688c8/src/libs/dualSenseBluetooth.cpp
++// https://github.com/biggsymobile-png/KytyPS5/blob/c1b93c0ca1fbc776a09456c0203aa5dde22688c8/src/libs/dualSenseHaptics.cpp
++// Speaker mute controls adapted from AstroHybrid's Kyty patch 0036 (GPL-2.0-only):
++// https://github.com/imnotsharingmyname/pcportastrobot/blob/aea611db3bab1c52f15cef29f432860979b4bdd1/Source/kyty-hybrid/0036-feat-hybrid-Bluetooth-DualSense-speaker-haptics-brid.patch
++
++#ifndef CORE_LIBS_PRX_LIBSCEVIDEOOUT_DUALSENSEBLUETOOTHSPEAKER_HPP
++#define CORE_LIBS_PRX_LIBSCEVIDEOOUT_DUALSENSEBLUETOOTHSPEAKER_HPP
++
++#include "prx/libSceVideoOut/include/DualSenseHaptics.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <opus.h>
++#include <span>
++
++namespace DualSenseBluetoothSpeaker {
++
++constexpr int SourceRate = 48'000;
++constexpr int PcmRate = 45'000;
++constexpr int OpusRate = 48'000;
++constexpr int OpusChannels = 2;
++constexpr int OpusFrames = 480;
++constexpr int OpusBytes = 200;
++constexpr int OpusBitrate = OpusBytes * 8 * OpusRate / OpusFrames;
++constexpr std::size_t PacketsPerReport = 2;
++constexpr std::size_t FramesPerReport = PacketsPerReport * OpusFrames;
++constexpr std::uint32_t SourceFramesPerReport = FramesPerReport * SourceRate / PcmRate;
++constexpr std::uint8_t HapticBlocksPerReport = 2;
++constexpr std::size_t HapticBytes = HapticBlocksPerReport * DualSenseHaptics::SamplesBytes;
++constexpr std::chrono::nanoseconds ReportInterval{1'000'000'000LL * FramesPerReport / PcmRate};
++constexpr std::size_t ReportBytes = 547;
++using Packet = std::array<std::uint8_t, PacketsPerReport * OpusBytes>;
++
++class Encoder {
++public:
++    Encoder() {
++        int result = OPUS_OK;
++        encoder.reset(opus_encoder_create(OpusRate, OpusChannels, OPUS_APPLICATION_AUDIO, &result));
++        if (!encoder || result != OPUS_OK ||
++            opus_encoder_ctl(encoder.get(), OPUS_SET_BITRATE(OpusBitrate)) != OPUS_OK ||
++            opus_encoder_ctl(encoder.get(), OPUS_SET_VBR(0)) != OPUS_OK ||
++            opus_encoder_ctl(encoder.get(), OPUS_SET_COMPLEXITY(0)) != OPUS_OK) {
++            encoder.reset();
++        }
++    }
++
++    bool Ready() const noexcept { return encoder != nullptr; }
++
++    bool Encode(std::span<const float, FramesPerReport> mono, Packet& output) {
++        if (!Ready()) return false;
++
++        std::array<float, OpusFrames * OpusChannels> stereo;
++        for (std::size_t packet = 0; packet < PacketsPerReport; ++packet) {
++            for (std::size_t frame = 0; frame < OpusFrames; ++frame) {
++                const float input = mono[packet * OpusFrames + frame];
++                const float sample = std::isfinite(input) ? std::clamp(input, -1.0f, 1.0f) : 0.0f;
++                stereo[frame * OpusChannels] = sample;
++                stereo[frame * OpusChannels + 1] = sample;
++            }
++            if (opus_encode_float(encoder.get(), stereo.data(), OpusFrames, output.data() + packet * OpusBytes, OpusBytes) != OpusBytes) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++private:
++    std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> encoder{nullptr, opus_encoder_destroy};
++};
++
++inline std::array<std::uint8_t, ReportBytes> AudioReport(std::uint8_t sequence, std::uint8_t counter,
++    std::span<const std::int8_t, HapticBytes> haptics, const Packet& opus) {
++    std::array<std::uint8_t, ReportBytes> report{};
++    report[0] = 0x39;
++    report[1] = static_cast<std::uint8_t>((sequence & 0x0f) << 4);
++    report[2] = 0x91;
++    report[3] = 6;
++    report[4] = 0x7e;
++    std::fill_n(report.begin() + 5, 4, 48);
++    report[9] = counter;
++    report[10] = 0xd2;
++    report[11] = DualSenseHaptics::SamplesBytes;
++    std::memcpy(report.data() + 12, haptics.data(), haptics.size());
++    report[140] = 0xd3;
++    report[141] = OpusBytes;
++    std::copy(opus.begin(), opus.end(), report.begin() + 142);
++    DualSenseHaptics::Sign(report);
++    return report;
++}
++
++inline std::array<std::uint8_t, DualSenseHaptics::PowerReportBytes> ControlReport(std::uint8_t sequence, bool speaker) {
++    auto report = DualSenseHaptics::PowerReport(sequence);
++    report[3] = 0x80;
++    report[4] |= 0x82;
++    if (speaker) {
++        report[3] |= 0x20;
++        report[8] = 0x64;
++        report[10] = 0x30;
++        report[12] = 0x10;
++        report[40] = 0x02;
++    }
++    DualSenseHaptics::Sign(report);
++    return report;
++}
++
++} // namespace DualSenseBluetoothSpeaker
++
++#endif
+diff --git a/core/libs/prx/libSceVideoOut/include/PadInput.hpp b/core/libs/prx/libSceVideoOut/include/PadInput.hpp
+index 25841aae6eaf90f190e1f3e767186abe87b93a8c..e417ba46244e23ae9298b7ca6545a79ef28bae21 100644
+--- a/core/libs/prx/libSceVideoOut/include/PadInput.hpp
++++ b/core/libs/prx/libSceVideoOut/include/PadInput.hpp
+@@ -66,8 +66,12 @@ private:
+     void publish(std::uint64_t frame, int slot);
+     void setMouseMode(bool enabled);
+     void openAvailableControllers();
++    void scanControllers();
++    void refreshControllers(std::uint64_t frame);
+     void openController(int deviceIndex);
+     void closeController(int slot);
++    bool selectPrimaryController(int slot);
++    void closePrimaryOutput();
+     PadInputState sampleController(int slot) const;
+     PadInputState handOff(int slot, PadInputState state);
+     void applyOutput();
+@@ -79,15 +83,18 @@ private:
+     void reportStatus();
+     void updatePort0();
+     void applyPort0(bool connected);
+-    void openHaptics(SDL_GameController* controller);
++    void openPrimaryOutput(SDL_GameController* controller);
+     void closeHaptics();
+     void streamHaptics();
++    void streamBluetoothSpeaker(std::uint8_t& sequence, std::uint8_t& counter);
+ 
+     Pad::InputMappingStore mappings;
+     std::shared_ptr<const Pad::InputConfiguration> appliedMapping;
+     Pad::KeyboardMouse keyboardMouse;
+     Pad::IdentifyMode identifyMode = Pad::IdentifyMode::Off;
+     Pad::ControllerAssignment controllerAssignment = Pad::ControllerAssignment::FromEnvironment();
++    bool automaticControllerAssignment = true;
++    std::chrono::steady_clock::time_point nextControllerScan{};
+     std::array<ControllerSlot, PAD_MAX_CONTROLLERS> slots{};
+     VideoOutTelemetry::PadChangeFilter telemetryFilter;
+     AgcDriver::PadStatusProvider statusProvider;
+@@ -95,6 +102,7 @@ private:
+     Port0Presence::Presence port0;
+     bool padCaptured = false;
+     bool hostFocusSynced = false;
++    bool usbSpeakerRouted = false;
+     SDL_hid_device* haptics = nullptr;
+     std::atomic<bool> hapticsRunning{false};
+     std::thread hapticsThread;
+diff --git a/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index 911b313d7ffe2ab7d057a125dd288087468e117e..fb4ba23a789dcdfbc1847701d0e24ff215fc4b77 100644
+--- a/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -17,6 +17,7 @@
+ #include "prx/libScePad/include/PadTriggerEffect.hpp"
+ #include "prx/libSceVideoOut/include/PadStatusSdl.hpp"
+ #include "prx/libSceVideoOut/include/DualSenseHaptics.hpp"
++#include "prx/libSceVideoOut/include/DualSenseBluetoothSpeaker.hpp"
+ #include "prx/libc/include/PreciseWait.hpp"
+ #include "prx/libSceMouse/include/MouseState.hpp"
+ #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
+@@ -64,6 +65,19 @@ void stopRumble(SDL_GameController* controller) {
+     if (SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) SDL_GameControllerRumbleTriggers(controller, 0, 0, 0);
+ }
+ 
++bool sendUsbSpeakerRoute(SDL_GameController* controller, bool speaker) {
++    std::array<std::uint8_t, 38> effect{};
++    effect[0] = speaker ? 0xA0 : 0x80;
++    effect[1] = 0x82;
++    if (speaker) {
++        effect[5] = 0x64;
++        effect[7] = 0x30;
++        effect[9] = 0x10;
++        effect[37] = 0x02;
++    }
++    return SDL_GameControllerSendEffect(controller, effect.data(), static_cast<int>(effect.size())) == 0;
++}
++
+ bool publishInputMapping(Pad::InputMappingStore& mappings, const std::string& titleId) {
+     Pad::InputConfiguration configuration;
+     std::string error;
+@@ -95,6 +109,8 @@ PadInput::PadInput(Pad::InputConfiguration configuration) : mappings(std::move(c
+     static_cast<void>(Pad::RumblePercent());
+     static_cast<void>(Pad::RumblePausesOnFocusLoss());
+     identifyMode = Pad::IdentifyModeFromEnvironment();
++    const char* automaticAssignment = std::getenv("ANYPS5_PAD_AUTO_ASSIGN");
++    automaticControllerAssignment = automaticAssignment == nullptr || std::string_view(automaticAssignment) != "0";
+     openAvailableControllers();
+     port0 = Port0Presence::Presence(port0Mode, slots[0].controller != nullptr);
+     if (port0Mode == Port0Presence::Mode::Controller) applyPort0(port0.Connected());
+@@ -117,12 +133,32 @@ void PadInput::openAvailableControllers() {
+             return;
+         }
+     }
++    scanControllers();
++}
++
++void PadInput::scanControllers() {
+     for (int deviceIndex = 0; deviceIndex < SDL_NumJoysticks(); ++deviceIndex) {
+-        if (!SDL_IsGameController(deviceIndex)) continue;
+         openController(deviceIndex);
+     }
+ }
+ 
++void PadInput::refreshControllers(std::uint64_t frame) {
++    const auto now = std::chrono::steady_clock::now();
++    if (now < nextControllerScan) return;
++    nextControllerScan = now + std::chrono::milliseconds{250};
++    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
++        if (SlotOccupied(slot) && !SDL_GameControllerGetAttached(slots[slot].controller)) {
++            closeController(slot);
++            publish(frame, slot);
++        }
++    }
++    scanControllers();
++    if (SlotOccupied(0)) return;
++    for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
++        if (selectPrimaryController(slot)) break;
++    }
++}
++
+ void PadInput::openController(int deviceIndex) {
+     if (!SDL_IsGameController(deviceIndex)) return;
+     const auto instanceId = SDL_JoystickGetDeviceInstanceID(deviceIndex);
+@@ -184,7 +220,8 @@ void PadInput::openController(int deviceIndex) {
+         PadSetPortConnected_nid_postfix(slot, true);
+         UserServiceSetUserConnected_nid_postfix(slot, true);
+     }
+-    if (slot == 0) openHaptics(gc);
++    if (slot == 0) openPrimaryOutput(gc);
++    else if (automaticControllerAssignment) selectPrimaryController(slot);
+ }
+ 
+ void PadInput::enableSensors(int slot) {
+@@ -234,17 +271,28 @@ void PadInput::closeStatus(int slot) {
+     slots[slot].statusHid = nullptr;
+ }
+ 
+-void PadInput::openHaptics(SDL_GameController* controller) {
++void PadInput::openPrimaryOutput(SDL_GameController* controller) {
+     if (controller == nullptr || SDL_GameControllerGetType(controller) != SDL_CONTROLLER_TYPE_PS5) return;
+     const char* path = SDL_GameControllerPath(controller);
+     if (path == nullptr) return;
+     bool bluetooth = false;
++    bool wired = false;
+     SDL_hid_device_info* devices = SDL_hid_enumerate(0x054c, 0);
+     for (auto* device = devices; device != nullptr; device = device->next) {
+-        if (device->path != nullptr && std::strcmp(device->path, path) == 0) bluetooth = device->interface_number == -1;
++        if (device->path == nullptr || std::strcmp(device->path, path) != 0) continue;
++        bluetooth = device->interface_number == -1;
++        wired = !bluetooth;
++        break;
+     }
+     SDL_hid_free_enumeration(devices);
+-    if (!bluetooth) return;
++    if (!bluetooth) {
++        if (wired) {
++            usbSpeakerRouted = sendUsbSpeakerRoute(controller, true);
++            if (usbSpeakerRouted) APS5_LOG_CHARS_OUT("Pad: selected the USB DualSense built-in speaker");
++            else APS5_LOG_ERR("Pad: could not select the USB DualSense built-in speaker: %s", SDL_GetError());
++        }
++        return;
++    }
+     haptics = SDL_hid_open_path(path, 0);
+     if (haptics == nullptr) {
+         APS5_LOG_ERR("Pad: could not open the Bluetooth DualSense for haptics: %s", SDL_GetError());
+@@ -259,10 +307,14 @@ void PadInput::openHaptics(SDL_GameController* controller) {
+ void PadInput::streamHaptics() {
+     std::uint8_t sequence = 0;
+     std::uint8_t counter = 0;
++    streamBluetoothSpeaker(sequence, counter);
++    if (!hapticsRunning) return;
++
+     const auto write = [this](std::span<const std::uint8_t> report) {
+         if (SDL_hid_write(haptics, report.data(), report.size()) >= 0) return true;
+         APS5_LOG_ERR("Pad: a Bluetooth DualSense haptics report failed (%s); haptics stop until the controller reconnects", SDL_GetError());
+         hapticsRunning = false;
++        PadSetHapticStreamOpen_nid_postfix(false);
+         return false;
+     };
+     if (!write(DualSenseHaptics::PowerReport(sequence++))) return;
+@@ -281,10 +333,88 @@ void PadInput::streamHaptics() {
+     }
+ }
+ 
++void PadInput::streamBluetoothSpeaker(std::uint8_t& sequence, std::uint8_t& counter) {
++    namespace Speaker = DualSenseBluetoothSpeaker;
++    static_assert(Speaker::SourceFramesPerReport == 1024);
++    Speaker::Encoder encoder;
++    if (!encoder.Ready()) {
++        APS5_LOG_CHARS_OUT("Pad: could not start the Bluetooth DualSense Opus encoder; speaker audio stays on the PC");
++        return;
++    }
++    const auto write = [this](std::span<const std::uint8_t> report) {
++        return SDL_hid_write(haptics, report.data(), report.size()) >= static_cast<int>(report.size());
++    };
++    if (!hapticsRunning) return;
++    if (!write(Speaker::ControlReport(sequence++, true))) {
++        APS5_LOG_ERR("Pad: could not select the Bluetooth DualSense built-in speaker (%s)", SDL_GetError());
++        return;
++    }
++
++    PadSetSpeakerStreamOpen_nid_postfix(true);
++    APS5_LOG_CHARS_OUT("Pad: Bluetooth DualSense speaker stream ready");
++    auto next = std::chrono::steady_clock::now();
++    bool reportedPlayback = false;
++    while (hapticsRunning) {
++        std::array<std::int8_t, Speaker::HapticBytes> vibration{};
++        const bool firstHaptic = PadWaitTakeHapticBlock_nid_postfix(vibration.data(), 5);
++        const auto queued = PadSpeakerQueuedFrames_nid_postfix();
++        if (!firstHaptic && queued == 0) continue;
++
++        const auto now = std::chrono::steady_clock::now();
++        if (next < now) {
++            next = now;
++            if (queued < Speaker::SourceFramesPerReport) next += Speaker::ReportInterval;
++        }
++        PreciseSleepUntil(next);
++        next += Speaker::ReportInterval;
++        if (!hapticsRunning) break;
++
++        if (!firstHaptic) PadWaitTakeHapticBlock_nid_postfix(vibration.data(), 0);
++        PadWaitTakeHapticBlock_nid_postfix(vibration.data() + DualSenseHaptics::SamplesBytes, 0);
++        std::array<float, Speaker::SourceFramesPerReport> input;
++        const auto loaded = PadTakeSpeakerFrames_nid_postfix(input.data(), Speaker::SourceFramesPerReport);
++        const bool speakerActive = std::any_of(input.begin(), input.begin() + loaded, [](float sample) { return sample != 0.0f; });
++        const bool hapticActive = std::any_of(vibration.begin(), vibration.end(), [](std::int8_t sample) { return sample != 0; });
++        if (!speakerActive && !hapticActive) continue;
++
++        std::array<float, Speaker::FramesPerReport> audio;
++        for (std::size_t frame = 0; frame < audio.size(); ++frame) {
++            const std::size_t phase = frame * Speaker::SourceRate;
++            const std::size_t source = phase / Speaker::PcmRate;
++            const float fraction = static_cast<float>(phase % Speaker::PcmRate) / Speaker::PcmRate;
++            audio[frame] = std::lerp(input[source], input[source + 1], fraction);
++        }
++        Speaker::Packet packet;
++        if (!encoder.Encode(audio, packet)) {
++            APS5_LOG_CHARS_OUT("Pad: Bluetooth DualSense Opus encoding failed; speaker audio returns to the PC");
++            break;
++        }
++        if (const auto due = hapticsReconfigureAt.load(); due != 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= due) {
++            hapticsReconfigureAt = 0;
++            if (!write(Speaker::ControlReport(sequence++, true))) {
++                APS5_LOG_ERR("Pad: could not restore the Bluetooth DualSense speaker route (%s)", SDL_GetError());
++                break;
++            }
++        }
++        counter += Speaker::HapticBlocksPerReport;
++        if (!write(Speaker::AudioReport(sequence++, counter, vibration, packet))) {
++            APS5_LOG_ERR("Pad: a Bluetooth DualSense speaker report failed (%s); speaker audio returns to the PC", SDL_GetError());
++            break;
++        }
++        if (speakerActive && !reportedPlayback) {
++            APS5_LOG_CHARS_OUT("Pad: sent controller speaker audio over Bluetooth");
++            reportedPlayback = true;
++        }
++    }
++    PadSetSpeakerStreamOpen_nid_postfix(false);
++    write(Speaker::ControlReport(sequence++, false));
++}
++
+ void PadInput::closeHaptics() {
+     if (haptics == nullptr) return;
+-    PadSetHapticStreamOpen_nid_postfix(false);
+     hapticsRunning = false;
++    PadSetSpeakerStreamOpen_nid_postfix(false);
++    PadSetHapticStreamOpen_nid_postfix(false);
+     if (hapticsThread.joinable()) hapticsThread.join();
+     SDL_hid_close(haptics);
+     haptics = nullptr;
+@@ -292,20 +422,61 @@ void PadInput::closeHaptics() {
+     hapticsReconfigureAt = 0;
+ }
+ 
++void PadInput::closePrimaryOutput() {
++    closeHaptics();
++    if (usbSpeakerRouted) {
++        if (SDL_GameControllerGetAttached(slots[0].controller)) sendUsbSpeakerRoute(slots[0].controller, false);
++        usbSpeakerRouted = false;
++    }
++}
++
++bool PadInput::selectPrimaryController(int slot) {
++    if (slot == 0 || !SlotOccupied(slot) || !SDL_GameControllerGetAttached(slots[slot].controller)) return false;
++    if (!controllerAssignment.SwapUnconfiguredSlots(0, static_cast<std::size_t>(slot))) return false;
++
++    closePrimaryOutput();
++    for (const int index : {0, slot}) {
++        auto& binding = slots[index];
++        if (binding.controller != nullptr && SDL_GameControllerGetAttached(binding.controller)) {
++            stopRumble(binding.controller);
++            if (SDL_GameControllerGetType(binding.controller) == SDL_CONTROLLER_TYPE_PS5 &&
++                (binding.outputState.triggerTouched[0] || binding.outputState.triggerTouched[1])) {
++                auto neutral = binding.outputState;
++                neutral.triggerDisabled = true;
++                const auto effect = PadTriggerEffect::Build(neutral);
++                SDL_GameControllerSendEffect(binding.controller, effect.data(), static_cast<int>(effect.size()));
++            }
++        }
++        binding.outputSequence = 0;
++        binding.outputState = {};
++        binding.outputPending = true;
++        binding.rumbleLive = false;
++        binding.nextRumbleRefresh = {};
++        binding.lightBar.Reset();
++        binding.triggerEffect.Reset();
++        binding.identify = Pad::IdentifyScheduler{};
++        PadClearTriggerStatus_nid_postfix(index);
++    }
++    std::swap(slots[0], slots[slot]);
++    const bool secondaryAttached = SlotOccupied(slot);
++    PadSetPortConnected_nid_postfix(slot, secondaryAttached);
++    UserServiceSetUserConnected_nid_postfix(slot, secondaryAttached);
++    enableSensors(0);
++    enableSensors(slot);
++    openPrimaryOutput(slots[0].controller);
++    APS5_LOG_OUT("Pad: assigned player 1 to %s", slots[0].name.c_str());
++    return true;
++}
++
+ void PadInput::closeController(int slot) {
+     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+     closeStatus(slot);
+-    if (slot == 0) closeHaptics();
+-    if (slots[slot].controller == nullptr) return;
++    if (!SlotOccupied(slot)) return;
++    if (slot == 0) closePrimaryOutput();
++    APS5_LOG_OUT("Pad: disconnected game controller (slot %d): %s", slot, slots[slot].name.c_str());
+     controllerAssignment.Disconnect(slot);
+     SDL_GameControllerClose(slots[slot].controller);
+-    slots[slot].controller = nullptr;
+-    slots[slot].instanceId = -1;
+-    slots[slot].kind = AgcDriver::PadKind::Unknown;
+-    slots[slot].name.clear();
+-    slots[slot].state = {};
+-    slots[slot].outputState = {};
+-    slots[slot].outputPending = false;
++    slots[slot] = {};
+     if (slot > 0) {
+         PadSetPortConnected_nid_postfix(slot, false);
+         UserServiceSetUserConnected_nid_postfix(slot, false);
+@@ -605,6 +776,10 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
+         else if (event.type == SDL_CONTROLLERDEVICEREMAPPED) which = event.cdevice.which;
+         for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+             if (slots[slot].controller != nullptr && slots[slot].instanceId == which) {
++                if (automaticControllerAssignment && event.type == SDL_CONTROLLERBUTTONDOWN && selectPrimaryController(slot)) {
++                    publish(window.FrameNumber(), slot);
++                    slot = 0;
++                }
+                 slots[slot].state = sampleController(slot);
+                 const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
+                     (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+@@ -683,7 +858,8 @@ void PadInput::Update(const DisplayWindow& window) {
+             break;
+         }
+     }
+-    if (anyController) SDL_GameControllerUpdate();
++    if (anyController || automaticControllerAssignment) SDL_GameControllerUpdate();
++    if (automaticControllerAssignment) refreshControllers(window.FrameNumber());
+     for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+         if (slots[slot].controller != nullptr) pollStatus(slot);
+     }
+diff --git a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+index edd97be6628cccf40910dd98ce658b5226a73c72..e1b4aba1aa4e632daad857632694901b99f34477 100644
+--- a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
++++ b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+@@ -59,6 +59,11 @@ constexpr std::uint64_t FLIP_ROOM_WAIT_MICROS = 60000000;
+ thread_local AgcDriver::FrameTiming::Clock::time_point lastMainFlip;
+ constexpr std::uint64_t PRESENT_POLL_MICROS = 10000;
+ constexpr std::int64_t FRAME_LIMIT_SLICE_NANOS = 20000000;
++#ifdef _WIN32
++constexpr Uint32 HOST_VIDEO_SUBSYSTEMS = SDL_INIT_VIDEO;
++#else
++constexpr Uint32 HOST_VIDEO_SUBSYSTEMS = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER;
++#endif
+ 
+ void require(bool condition, const char* reason) {
+     if (!condition) throw std::runtime_error(std::string("VideoOut: ") + reason);
+@@ -403,8 +408,8 @@ VideoOutDriver::VideoOutDriver() {
+         SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+ #endif
+         if (const char* keepAwake = std::getenv("ANYPS5_KEEP_AWAKE"); keepAwake != nullptr && std::strcmp(keepAwake, "0") == 0) SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+-        if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) < 0) {
+-            throw std::runtime_error(std::string("SDL_InitSubSystem(VIDEO | GAMECONTROLLER) failed: ") + SDL_GetError());
++        if (SDL_InitSubSystem(HOST_VIDEO_SUBSYSTEMS) < 0) {
++            throw std::runtime_error(std::string("SDL host video initialization failed: ") + SDL_GetError());
+         }
+     });
+     try {
+@@ -436,7 +441,7 @@ VideoOutDriver::VideoOutDriver() {
+             flipQueue->changed.NotifyAll();
+             presentThread.join();
+         }
+-        OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER); });
++        OnMainThread([] { SDL_QuitSubSystem(HOST_VIDEO_SUBSYSTEMS); });
+         throw;
+     }
+ }
+@@ -465,7 +470,7 @@ void VideoOutDriver::Shutdown() {
+             if (outputs[handle]) close(handle);
+         }
+     }
+-    OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER); });
++    OnMainThread([] { SDL_QuitSubSystem(HOST_VIDEO_SUBSYSTEMS); });
+     stopped = true;
+     std::lock_guard lock(flipQueue->mutex);
+     if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
+@@ -871,9 +876,23 @@ std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::overlayPlane() {
+ }
+ 
+ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& started) {
++#ifdef _WIN32
++    struct GameControllerSubsystem {
++        bool initialized = false;
++        ~GameControllerSubsystem() {
++            if (initialized) SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
++        }
++    } controllers;
++#endif
+     AgcDriver::PresentationIdle idle = nullptr;
+     try {
+         OnMainThread([&] {
++#ifdef _WIN32
++            if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) < 0) {
++                throw std::runtime_error(std::string("SDL game controller initialization failed: ") + SDL_GetError());
++            }
++            controllers.initialized = true;
++#endif
+             window.Ensure(VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT);
+             updateDisplayRefreshRate();
+         });
+diff --git a/core/libs/prx/libSceVideoOut/tests/PadPort0.cpp b/core/libs/prx/libSceVideoOut/tests/PadPort0.cpp
+index 2bcdac0b9359b9887b4b7f38d1b9c523b6aca9d4..ea05e3ca30ab4a870bd002d36572061a712e084f 100644
+--- a/core/libs/prx/libSceVideoOut/tests/PadPort0.cpp
++++ b/core/libs/prx/libSceVideoOut/tests/PadPort0.cpp
+@@ -188,6 +188,11 @@ void CheckWatchReloadClearsLatchedKeyboard(DisplayWindow& window) {
+ }
+ 
+ int main() {
++#ifdef _WIN32
++    _putenv_s("ANYPS5_PAD_AUTO_ASSIGN", "0");
++#else
++    setenv("ANYPS5_PAD_AUTO_ASSIGN", "0", 1);
++#endif
+     Require(SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) == 0, "SDL init failed");
+     const int hostJoysticks = SDL_NumJoysticks();
+     if (hostJoysticks < 0) {
+diff --git a/core/libs/prx/libSceVideoOut/tests/PadSdl.cpp b/core/libs/prx/libSceVideoOut/tests/PadSdl.cpp
+index 9dfb4d76d82f28d566ce8b2165d00076ae7e6018..633be0a43c76ab7dd0dc095f18e93f4efd3c4fbf 100644
+--- a/core/libs/prx/libSceVideoOut/tests/PadSdl.cpp
++++ b/core/libs/prx/libSceVideoOut/tests/PadSdl.cpp
+@@ -86,6 +86,85 @@ void DuplicateConfiguredSerialIsRejected() {
+     Require(rejected);
+ }
+ 
++void ControllerHotplugWithoutDeviceEvents() {
++#ifdef _WIN32
++    Require(_putenv_s("ANYPS5_PAD_AUTO_ASSIGN", "") == 0);
++#else
++    Require(unsetenv("ANYPS5_PAD_AUTO_ASSIGN") == 0);
++#endif
++    {
++        constexpr std::uint32_t Cross = 0x4000;
++        constexpr std::uint32_t Circle = 0x2000;
++        Pad::Initialize();
++        DisplayWindow window;
++        PadInput padInput;
++        Require(!padInput.SlotOccupied(0));
++
++        const auto waitFor = [&](auto ready, std::source_location where = std::source_location::current()) {
++            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
++            do {
++                SDL_FlushEvent(SDL_CONTROLLERDEVICEADDED);
++                SDL_FlushEvent(SDL_CONTROLLERDEVICEREMOVED);
++                padInput.Update(window);
++                if (ready()) return;
++                std::this_thread::sleep_for(std::chrono::milliseconds{10});
++            } while (std::chrono::steady_clock::now() < deadline);
++            Require(false, where);
++        };
++        SDL_VirtualJoystickDesc desc{};
++        desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
++        desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
++        desc.naxes = 6;
++        desc.nbuttons = 16;
++        desc.name = "Virtual hotplug controller 1";
++        const int olderDevice = SDL_JoystickAttachVirtualEx(&desc);
++        Require(olderDevice >= 0 && SDL_IsGameController(olderDevice));
++        SDL_Joystick* older = SDL_JoystickOpen(olderDevice);
++        Require(older != nullptr);
++        Require(SDL_JoystickSetVirtualAxis(older, SDL_CONTROLLER_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MIN) == 0);
++        waitFor([&] { return padInput.SlotOccupied(0) && Pad::ReadState(0).left_stick_x < 64; });
++
++        desc.name = "Virtual hotplug controller 2";
++        const int newerDevice = SDL_JoystickAttachVirtualEx(&desc);
++        Require(newerDevice >= 0 && SDL_IsGameController(newerDevice));
++        SDL_Joystick* newer = SDL_JoystickOpen(newerDevice);
++        Require(newer != nullptr);
++        Require(SDL_JoystickSetVirtualAxis(newer, SDL_CONTROLLER_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MAX) == 0);
++        waitFor([&] { return padInput.SlotOccupied(1) && Pad::ReadState(0).left_stick_x > 192; });
++
++        Require(SDL_JoystickSetVirtualButton(older, SDL_CONTROLLER_BUTTON_A, 1) == 0);
++        SDL_GameControllerUpdate();
++        SDL_Event press{};
++        press.type = SDL_CONTROLLERBUTTONDOWN;
++        press.cbutton.which = SDL_JoystickInstanceID(older);
++        press.cbutton.button = SDL_CONTROLLER_BUTTON_A;
++        press.cbutton.state = SDL_PRESSED;
++        padInput.HandleEvent(press, window);
++        const auto promoted = Pad::ReadState(0);
++        Require(promoted.left_stick_x < 64 && (promoted.buttons & Cross) != 0);
++
++        Require(SDL_JoystickDetachVirtual(olderDevice) == 0);
++        SDL_JoystickClose(older);
++        waitFor([&] {
++            const auto fallback = Pad::ReadState(0);
++            return padInput.SlotOccupied(0) && !padInput.SlotOccupied(1) && fallback.left_stick_x > 192 && (fallback.buttons & Cross) == 0;
++        });
++        Require(SDL_JoystickSetVirtualButton(newer, SDL_CONTROLLER_BUTTON_B, 1) == 0);
++        waitFor([&] { return (Pad::ReadState(0).buttons & Circle) != 0; });
++
++        Require(SDL_NumJoysticks() == 1);
++        Require(SDL_JoystickGetDeviceInstanceID(0) == SDL_JoystickInstanceID(newer));
++        Require(SDL_JoystickDetachVirtual(0) == 0);
++        SDL_JoystickClose(newer);
++        waitFor([&] { return !padInput.SlotOccupied(0) && (Pad::ReadState(0).buttons & (Cross | Circle)) == 0; });
++    }
++#ifdef _WIN32
++    Require(_putenv_s("ANYPS5_PAD_AUTO_ASSIGN", "0") == 0);
++#else
++    Require(setenv("ANYPS5_PAD_AUTO_ASSIGN", "0", 1) == 0);
++#endif
++}
++
+ void HandOff(PadInput& padInput, const DisplayWindow& window, int device) {
+     constexpr std::uint32_t Cross = 0x4000;
+     constexpr std::uint32_t R2 = 0x0200;
+@@ -495,6 +574,8 @@ int main() {
+         return 77;
+     }
+ 
++    ControllerHotplugWithoutDeviceEvents();
++
+     SDL_VirtualJoystickDesc desc{};
+     desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;

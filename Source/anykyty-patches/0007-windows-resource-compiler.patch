@@ -1,0 +1,13 @@
+diff --git a/core/libs/prx/libcurl/CMakeLists.txt b/core/libs/prx/libcurl/CMakeLists.txt
+--- a/core/libs/prx/libcurl/CMakeLists.txt
++++ b/core/libs/prx/libcurl/CMakeLists.txt
+@@ -43,7 +43,8 @@ set(curlBackendOptions
+     -DPICKY_COMPILER:BOOL=OFF
+ )
+ if(MINGW)
++    get_filename_component(curlResourcePreprocessor "${CMAKE_C_COMPILER}" NAME)
+     file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/BackendResourceRule.cmake CONTENT
+-        "set(CMAKE_RC_COMPILE_OBJECT \"<CMAKE_RC_COMPILER> -O coff <DEFINES> <FLAGS> <SOURCE> <OBJECT>\")\n")
++        "set(CMAKE_RC_COMPILE_OBJECT \"<CMAKE_RC_COMPILER> --preprocessor=${curlResourcePreprocessor} --preprocessor-arg=-E --preprocessor-arg=-xc-header --preprocessor-arg=-DRC_INVOKED -O coff <DEFINES> <FLAGS> <SOURCE> <OBJECT>\")\n")
+     list(APPEND curlBackendOptions -DCMAKE_PROJECT_INCLUDE:FILEPATH=${CMAKE_CURRENT_BINARY_DIR}/BackendResourceRule.cmake)
+ endif()

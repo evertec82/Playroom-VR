@@ -1,0 +1,45 @@
+diff --git a/core/libs/prx/libScePad/src/PadState.cpp b/core/libs/prx/libScePad/src/PadState.cpp
+index 92415c3..b70b8a2 100644
+--- a/core/libs/prx/libScePad/src/PadState.cpp
++++ b/core/libs/prx/libScePad/src/PadState.cpp
+@@ -775,8 +775,38 @@ extern "C" void PadGetTriggerEffectState_nid_postfix(int port, std::int32_t* sta
+     std::lock_guard lock(stateMutex);
+     auto& slot = slots[port];
+     if (!slot.liveTriggerStatusValid) {
+-        states[0] = 0;
+-        states[1] = 0;
++        // Changed by PlayroomNative (2026-11-30): without a DualSense trigger report (DualShock 4, Xbox and other pads,
++        // keyboard) the state used to stay 0, so a title that waits for a weapon trigger to fire (Astro's Playroom's
++        // minigun on R2) never fired. Work it out from the trigger's travel and the effect the title set instead.
++        const std::uint8_t travel[2] = {slot.state.analogButtonsL2, slot.state.analogButtonsR2};
++        for (int trigger = 0; trigger < 2; ++trigger) {
++            const auto& request = slot.output.trigger[trigger];
++            if (!request.valid || slot.output.triggerDisabled) {
++                states[trigger] = 0;
++                continue;
++            }
++            const std::uint16_t zones = static_cast<std::uint16_t>(request.effect[1] | (request.effect[2] << 8));
++            int first = -1;
++            int last = -1;
++            for (int zone = 0; zone < 10; ++zone) {
++                if ((zones & (1u << zone)) == 0) continue;
++                if (first < 0) first = zone;
++                last = zone;
++            }
++            const int position = std::min(9, travel[trigger] * 10 / 256);   // the DualSense's ten trigger zones
++            switch (request.effect[0]) {
++                case 0x25:   // weapon: standby before its start zone, pulling up to its end zone, fired past it
++                    states[trigger] = first < 0 ? 0 : position >= last ? 5 : position >= first ? 4 : 3;
++                    break;
++                case 0x21:   // feedback: active once the trigger reaches the resistance
++                    states[trigger] = first < 0 ? 0 : position >= first ? 2 : 1;
++                    break;
++                case 0x26:   // vibration: active once the trigger reaches the vibrating zone
++                    states[trigger] = first < 0 ? 0 : position >= first ? 7 : 6;
++                    break;
++                default: states[trigger] = 0; break;
++            }
++        }
+         return;
+     }
+     states[0] = triggerState(slot.liveTriggerEffects[0], slot.liveTriggerStatuses[0]);

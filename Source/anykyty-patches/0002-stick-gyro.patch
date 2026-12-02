@@ -1,0 +1,34 @@
+diff --git a/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index 078f08a..06b8ddc 100644
+--- a/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -505,6 +505,29 @@ PadInputState PadInput::sampleController(int slot) const {
+             for (int i = 0; i < 3; ++i) { result.accel[i] = accel[i]; result.gyro[i] = gyro[i]; }
+         }
+     }
++    // Changed by PlayroomNative (2026-11-30): ANYPS5_STICK_GYRO=1 gives controllers without motion sensors a gyro.
++    // Holding Back (View, Select, Minus) and moving the right stick turns the pad instead of the camera, at
++    // ANYPS5_STICK_GYRO_SPEED rad/s at full tilt (default 3), on the same axes as ANYPS5_MOUSE_GYRO. Back held with
++    // the stick at rest still does what it did before (the touchpad button by default).
++    static const bool stickGyro = std::getenv("ANYPS5_STICK_GYRO") != nullptr && std::string_view(std::getenv("ANYPS5_STICK_GYRO")) == "1";
++    if (stickGyro && !result.hasMotion && SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_BACK) != 0 &&
++        (right[0] != 128 || right[1] != 128)) {
++        static const double speed = [] {
++            const char* value = std::getenv("ANYPS5_STICK_GYRO_SPEED");
++            const double parsed = value != nullptr ? std::atof(value) : 0.0;
++            return parsed > 0.0 ? std::clamp(parsed, 0.1, 20.0) : 3.0;
++        }();
++        const auto deflection = [](std::uint8_t value) { return value < 128 ? (value - 128) / 128.0 : (value - 128) / 127.0; };
++        result.hasMotion = true;
++        result.accel = {0.0f, 9.80665f, 0.0f};
++        result.gyro = {0.0f, static_cast<float>(deflection(right[1]) * speed), static_cast<float>(deflection(right[0]) * speed)};
++        result.sticks[2] = 128;
++        result.sticks[3] = 128;
++        const auto backDefault = hasPlayStationLayout ? Pad::PadButton::None : DefaultControllerButtons[SDL_CONTROLLER_BUTTON_BACK];
++        const auto backButton = appliedMapping->controllerButtons[SDL_CONTROLLER_BUTTON_BACK].value_or(backDefault);
++        if (backButton != Pad::PadButton::None) result.buttons &= ~static_cast<std::uint32_t>(backButton);
++        if (backButton == Pad::PadButton::TouchPad) touchpadButtonPressed = false;
++    }
+     if (SDL_GameControllerGetNumTouchpads(controller) > 0) {
+         for (int finger = 0; finger < 2; ++finger) {
+             Uint8 down = 0;

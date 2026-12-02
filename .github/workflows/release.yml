@@ -1,0 +1,95 @@
+# Builds the Windows package PlayroomNative-<tag>-Windows-x64.zip on GitHub's servers and attaches it to the release
+# of the tag. A new release is created as a DRAFT: it is published by hand after the package was tested, and from
+# then on RecompLauncher offers it. The package holds no game files (Tools/package_release.ps1 checks that, and that
+# no folder names of the building machine are inside).
+name: Release package
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build the package for
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 330
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Free disk space
+        shell: pwsh
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{ n = 'Free GB'; e = { [math]::Round($_.Free / 1GB, 1) } }
+
+      # WinLibs' CMake has no CA bundle of its own; point it at the one of Git for Windows, as AnyKyty's CI does.
+      - name: CA bundle for CMake downloads
+        shell: bash
+        run: |
+          for prefix in mingw64 ucrt64; do
+            bundle="C:/Program Files/Git/$prefix/etc/ssl/certs/ca-bundle.crt"
+            if [ -f "$bundle" ]; then echo "SSL_CERT_FILE=$bundle" >> "$GITHUB_ENV"; exit 0; fi
+          done
+          echo "::warning::No CA bundle found in Git for Windows"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: CMake and Ninja
+        run: python -m pip install --disable-pip-version-check cmake ninja
+
+      - name: Toolchain cache (WinLibs GCC 15.2.0 r7, LLVM 21.1.8)
+        uses: actions/cache@v4
+        with:
+          path: Tools/toolchains
+          key: toolchains-winlibs-15.2.0-r7-llvm-21.1.8-v1
+
+      - name: Build AnyKyty at the pinned commit
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File Tools/build_anykyty.ps1 -Setup -DownloadToolchain -Jobs $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { Get-Content Logs/anykyty_build.log -Tail 80; exit 1 }
+
+      - name: Make the package
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File Tools/package_release.ps1 -Version $env:TAG
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Keep the package as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PlayroomNative-${{ env.TAG }}-Windows-x64
+          path: Build/package/PlayroomNative-${{ env.TAG }}-Windows-x64.zip
+          compression-level: 0
+          retention-days: 14
+
+      - name: Attach to the release (a new release starts as a draft)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "Build/package/PlayroomNative-$env:TAG-Windows-x64.zip"
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $zip --clobber
+          } else {
+            powershell -NoProfile -ExecutionPolicy Bypass -File Tools/release_notes.ps1 -Tag $env:TAG -Out release-notes.md
+            gh release create $env:TAG $zip --draft --verify-tag --title "$env:TAG" --notes-file release-notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "SHA-256: $((Get-FileHash $zip).Hash.ToLowerInvariant())" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY

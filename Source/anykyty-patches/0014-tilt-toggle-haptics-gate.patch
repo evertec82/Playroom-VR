@@ -1,0 +1,55 @@
+diff --git a/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index f08bab2..6511e00 100644
+--- a/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -531,7 +531,16 @@ void PadInput::applyOutput() {
+             const int parsed = value != nullptr ? std::atoi(value) : -1;
+             return parsed >= 0 ? static_cast<unsigned>(std::min(parsed, 100)) : 30u;
+         }();
++        // Changed by PlayroomNative (2026-12-01): off a DualSense, haptics weaker than ANYPS5_HAPTICS_GATE (0-255,
++        // default 64: a quarter) do not reach the motors: the faint haptics the title plays for footsteps and
++        // surroundings made Xbox pads hum all the time, while the hits stay.
++        static const unsigned hapticsGate = [] {
++            const char* value = std::getenv("ANYPS5_HAPTICS_GATE");
++            const int parsed = value != nullptr ? std::atoi(value) : -1;
++            return parsed >= 0 ? static_cast<unsigned>(std::min(parsed, 255)) : 64u;
++        }();
+         const auto hapticScale = [&](std::uint8_t value) {
++            if (!isPs5 && value < hapticsGate) return std::uint8_t{0};
+             return isPs5 ? value : static_cast<std::uint8_t>(value * hapticsPercent / 100u);
+         };
+         const auto large = std::max(slots[slot].outputState.vibrationLarge, hapticScale(slots[slot].outputState.audioVibrationLarge));
+@@ -708,7 +717,32 @@ PadInputState PadInput::sampleController(int slot) const {
+         const double seconds = tilt.at == std::chrono::steady_clock::time_point{} ? 0.0
+                                                                                    : std::min(0.1, std::chrono::duration<double>(now - tilt.at).count());
+         tilt.at = now;
+-        const bool leaning = SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_BACK) != 0 && (right[0] != 128 || right[1] != 128);
++        // Changed by PlayroomNative (2026-12-01): ANYPS5_TILT_TOGGLE=1, Back + right stick click (R3) switches a tilt mode
++        // on and off: while it is on, the right stick tilts without holding Back, so one hand is free for the rest
++        // (the rolling ball, long motion sections). Both buttons are kept from the game while pressed together.
++        static const bool tiltToggle = std::getenv("ANYPS5_TILT_TOGGLE") != nullptr && std::string_view(std::getenv("ANYPS5_TILT_TOGGLE")) == "1";
++        struct TiltMode { bool on = false; bool comboDown = false; };
++        static std::array<TiltMode, PAD_MAX_CONTROLLERS> modes{};
++        auto& mode = modes[static_cast<std::size_t>(slot)];
++        const bool backDown = SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_BACK) != 0;
++        const bool combo = tiltToggle && backDown && SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
++        if (combo && !mode.comboDown) {
++            mode.on = !mode.on;
++            APS5_LOG_OUT("Pad: tilt mode %s (slot %d): the right stick %s", mode.on ? "on" : "off", slot, mode.on ? "tilts the controller" : "turns the camera again");
++        }
++        mode.comboDown = combo;
++        if (combo) {
++            const auto mapped = [&](SDL_GameControllerButton source) {
++                const auto fallback = source == SDL_CONTROLLER_BUTTON_BACK && hasPlayStationLayout ? Pad::PadButton::None : DefaultControllerButtons[source];
++                return appliedMapping->controllerButtons[source].value_or(fallback);
++            };
++            for (const auto source : {SDL_CONTROLLER_BUTTON_BACK, SDL_CONTROLLER_BUTTON_RIGHTSTICK}) {
++                const auto button = mapped(source);
++                if (button != Pad::PadButton::None) result.buttons &= ~static_cast<std::uint32_t>(button);
++                if (button == Pad::PadButton::TouchPad) touchpadButtonPressed = false;
++            }
++        }
++        const bool leaning = (backDown || mode.on) && !combo && (right[0] != 128 || right[1] != 128);
+         const auto deflection = [](std::uint8_t value) { return value < 128 ? (value - 128) / 128.0 : (value - 128) / 127.0; };
+         const double limit = Pad::TiltLimitRadians();
+         const double targetRoll = leaning ? -deflection(right[0]) * limit : 0.0;    // stick right: right side down

@@ -1,0 +1,39 @@
+diff --git a/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp b/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
+index 88f922c..287e17f 100644
+--- a/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
++++ b/core/libs/prx/libSceAgcDriver/KytyShim/src/CompileNotice.cpp
+@@ -9,6 +9,7 @@
+ #include <cinttypes>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <deque>
+ #include <mutex>
+ #include <optional>
+@@ -377,6 +378,16 @@ std::uint64_t Revision() noexcept {
+     return visualRevision.load(std::memory_order_acquire);
+ }
+ 
++// Changed by PlayroomNative (2026-11-30): ANYPS5_COMPILE_NOTICE=0 hides the small in-game "Compiling shaders" box. The full-screen progress shown while the
++// game boots or before its first image stays, so a long first compile never looks like a hang.
++bool InGameNoticeEnabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("ANYPS5_COMPILE_NOTICE");
++        return value == nullptr || std::string(value) != "0";
++    }();
++    return enabled;
++}
++
+ bool LayOut(AgcDriver::OverlayLayout& layout, VkExtent2D extent, bool loading) {
+     if (extent.width == 0 || extent.height == 0) return false;
+     const auto shot = Take();
+@@ -384,7 +395,8 @@ bool LayOut(AgcDriver::OverlayLayout& layout, VkExtent2D extent, bool loading) {
+     const auto width = static_cast<std::int32_t>(extent.width);
+     const auto height = static_cast<std::int32_t>(extent.height);
+     if (loading || shot->boot) LayOutScreen(layout, *shot, width, height);
+-    else LayOutCompact(layout, *shot, width, height);
++    else if (InGameNoticeEnabled()) LayOutCompact(layout, *shot, width, height);
++    else return false;
+     return true;
+ }
+ 

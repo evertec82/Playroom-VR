@@ -1,0 +1,52 @@
+diff --git a/core/libs/prx/libc/src/GuestArena.cpp b/core/libs/prx/libc/src/GuestArena.cpp
+index 7fd8e64..4c646d1 100644
+--- a/core/libs/prx/libc/src/GuestArena.cpp
++++ b/core/libs/prx/libc/src/GuestArena.cpp
+@@ -7,6 +7,7 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <exception>
++#include <cstring>
+ #ifndef _WIN32
+ #include <cerrno>
+ #include <fstream>
+@@ -367,6 +368,39 @@ private:
+         GetSystemInfo(&system);
+         const std::uintptr_t granularity = system.dwAllocationGranularity;
+         const std::uintptr_t end = ApplicationAreaEnd;
++        {   // Changed by PlayroomNative (2026-11-30): start CUDA (used by NVIDIA DLSS / Frame Generation) before the guest arena
++            // takes every free address below 0xFC00000000, so CUDA's own reservations become host holes.
++            const char* upscale = std::getenv("PLAYROOM_UPSCALE");
++            const char* generation = std::getenv("PLAYROOM_FRAME_GENERATION");
++            const bool wanted = (upscale != nullptr && std::strcmp(upscale, "dlss") == 0) ||
++                                (generation != nullptr && *generation != '\0' && std::strcmp(generation, "off") != 0) ||
++                                std::getenv("PLAYROOM_EARLY_CUDA") != nullptr;
++            if (wanted) {
++                // Keep CUDA out of the low guest range, where the title maps memory at fixed addresses
++                // (0x300000000 and up): hold every free run below the fence while CUDA starts, then give it back.
++                const char* fenceText = std::getenv("PLAYROOM_CUDA_FENCE");
++                const std::uintptr_t fence = fenceText != nullptr ? std::strtoull(fenceText, nullptr, 0) : 0x8000000000ull;
++                std::vector<void*> held;
++                for (std::uintptr_t cursor = ArenaStart; cursor < fence;) {
++                    MEMORY_BASIC_INFORMATION info{};
++                    if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0) break;
++                    const auto regionEnd = std::min(fence, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
++                    const auto first = info.State == MEM_FREE ? std::min(regionEnd, alignUp(cursor, granularity)) : regionEnd;
++                    const auto last = std::max(first, regionEnd & ~(granularity - 1));
++                    if (first < last) {
++                        if (void* block = VirtualAlloc(reinterpret_cast<void*>(first), last - first, MEM_RESERVE, PAGE_NOACCESS)) held.push_back(block);
++                    }
++                    cursor = regionEnd;
++                }
++                HMODULE cuda = LoadLibraryW(L"nvcuda.dll");
++                using CuInit = int(__stdcall*)(unsigned int);
++                auto* cuInit = cuda ? reinterpret_cast<CuInit>(reinterpret_cast<void*>(GetProcAddress(cuda, "cuInit"))) : nullptr;
++                const int result = cuInit ? cuInit(0) : -1;
++                for (void* block : held) VirtualFree(block, 0, MEM_RELEASE);
++                std::fprintf(stderr, "[playroom] CUDA started before the guest arena below 0x%llx held in %zu runs: cuInit -> %d\n",
++                             static_cast<unsigned long long>(fence), held.size(), result);
++            }
++        }
+         std::uint32_t retries = 0;
+         for (std::uintptr_t cursor = ArenaStart; cursor < end;) {
+             MEMORY_BASIC_INFORMATION info{};

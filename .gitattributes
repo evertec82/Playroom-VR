@@ -1,0 +1,2 @@
+# Patches for AnyKyty must keep the LF line endings of its sources, also on Windows checkouts (autocrlf).
+*.patch -text

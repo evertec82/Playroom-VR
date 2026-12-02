@@ -1,0 +1,201 @@
+diff --git a/core/libs/prx/libScePad/include/KeyboardMouse.hpp b/core/libs/prx/libScePad/include/KeyboardMouse.hpp
+index ff8b07b..c5786f9 100644
+--- a/core/libs/prx/libScePad/include/KeyboardMouse.hpp
++++ b/core/libs/prx/libScePad/include/KeyboardMouse.hpp
+@@ -126,10 +126,16 @@ private:
+     double touchKeyX = 0.0;
+     double touchKeyY = 0.0;
+     bool touchKeyEvent(const SDL_Event& event);
++    double tiltRoll = 0.0;
++    double tiltPitch = 0.0;
++    std::array<double, 2> tiltRate{};   // pitch, roll in rad/s
++    bool tiltRatePublished = false;
+     std::uint32_t padButtons = 0;
+ };
+ 
+ std::uint8_t StickByte(double deflection);
++double TiltLimitRadians();
++std::array<float, 3> TiltGravity(double roll, double pitch);
+ 
+ }
+ 
+diff --git a/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp b/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+index 741f325..7c81b7b 100644
+--- a/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
++++ b/core/libs/prx/libSceVideoOut/src/KeyboardMouse.cpp
+@@ -143,6 +143,18 @@ std::array<double, 2> Pad::MouseStick::Deflection() const {
+     return {speedX / speed * deflection, speedY / speed * deflection};
+ }
+ 
++// Changed by PlayroomNative (2026-11-30): a held tilt for controllers without a motion sensor and for the mouse.
++double Pad::TiltLimitRadians() {
++    static const double limit = envNumber("ANYPS5_TILT_MAX_DEGREES", 45.0, 5.0, 85.0) * 3.14159265358979323846 / 180.0;
++    return limit;
++}
++
++std::array<float, 3> Pad::TiltGravity(double roll, double pitch) {
++    constexpr double g = 9.80665;
++    return {static_cast<float>(g * std::sin(roll) * std::cos(pitch)), static_cast<float>(g * std::cos(roll) * std::cos(pitch)),
++            static_cast<float>(-g * std::sin(pitch))};
++}
++
+ std::uint8_t Pad::StickByte(double deflection) {
+     const double clamped = std::clamp(deflection, -1.0, 1.0);
+     return static_cast<std::uint8_t>(std::lround(clamped < 0.0 ? 128.0 + clamped * 128.0 : 128.0 + clamped * 127.0));
+@@ -249,11 +261,27 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
+         lastAdvance = now;
+         if (mouseMode) mouse.Advance(seconds);
+         gyroRate = mouseGyro && mouseMode && seconds > 0.0 ? std::array<double, 2>{gyroCountsX / seconds, gyroCountsY / seconds} : std::array<double, 2>{};
++        // Changed by PlayroomNative (2026-11-30): the mouse holds a tilt (roll from left/right, pitch from up/down),
++        // so the accelerometer leans with it; a title that reads the controller's angle sees it stay tilted.
++        if (mouseGyro && mouseMode && seconds > 0.0) {
++            const double perCount = MouseGyroRadiansPerCount * mouseGyroScale();
++            const double limit = Pad::TiltLimitRadians();
++            const double roll = std::clamp(tiltRoll - gyroCountsX * perCount, -limit, limit);
++            const double pitch = std::clamp(tiltPitch + gyroCountsY * perCount, -limit, limit);
++            tiltRate = {(pitch - tiltPitch) / seconds, (roll - tiltRoll) / seconds};
++            tiltRoll = roll;
++            tiltPitch = pitch;
++        } else {
++            tiltRate = {};
++            if (!mouseGyro || !mouseMode) tiltRoll = tiltPitch = 0.0;
++        }
+         gyroCountsX = 0.0;
+         gyroCountsY = 0.0;
+     }
+     bool changed = advanceAxes(now);
+     if (gyroRate[0] != 0.0 || gyroRate[1] != 0.0) changed = true;
++    if (tiltRate[0] != 0.0 || tiltRate[1] != 0.0 || tiltRatePublished) changed = true;
++    tiltRatePublished = tiltRate[0] != 0.0 || tiltRate[1] != 0.0;
+     for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+         const auto& binding = configuration.bindings[index];
+         if (pressed[index] && binding.control == InputControl::Shake) changed = true;
+@@ -295,6 +323,8 @@ void Pad::KeyboardMouse::SetMouseGyro(bool enabled) {
+         gyroCountsX = 0.0;
+         gyroCountsY = 0.0;
+         gyroRate = {};
++        tiltRoll = tiltPitch = 0.0;
++        tiltRate = {};
+     }
+ }
+ 
+@@ -492,10 +522,13 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
+         state.analogButtonsL2 = std::max(state.analogButtonsL2, triggerByte(triggerAxes[0]));
+         state.analogButtonsR2 = std::max(state.analogButtonsR2, triggerByte(triggerAxes[1]));
+     }
+-    if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
++    if (mouseGyro && mouseMode && (tiltRoll != 0.0 || tiltPitch != 0.0 || tiltRate[0] != 0.0 || tiltRate[1] != 0.0)) {
++        // A held tilt: gravity leans with the controller (roll about +Z, pitch about +X, SDL axes), and the gyro
++        // reports how fast the angle changes. A real motion sensor (DualSense) keeps its own accelerometer.
++        if (!controller.hasMotion) state.accel = TiltGravity(tiltRoll, tiltPitch);
+         state.hasMotion = true;
+-        state.gyro[1] += static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount * mouseGyroScale());
+-        state.gyro[2] += static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount * mouseGyroScale());
++        state.gyro[0] += static_cast<float>(tiltRate[0]);
++        state.gyro[2] += static_cast<float>(tiltRate[1]);
+     }
+     if (mouseTouch) {
+         if (!state.touch[0].active) state.touch[0] = *mouseTouch;
+diff --git a/core/libs/prx/libSceVideoOut/src/PadInput.cpp b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+index 06b8ddc..911b313 100644
+--- a/core/libs/prx/libSceVideoOut/src/PadInput.cpp
++++ b/core/libs/prx/libSceVideoOut/src/PadInput.cpp
+@@ -352,11 +352,29 @@ void PadInput::applyOutput() {
+         if (controller == nullptr) continue;
+         const auto now = std::chrono::steady_clock::now();
+         const bool isPs5 = SDL_GameControllerGetType(controller) == SDL_CONTROLLER_TYPE_PS5;
+-        const auto large = std::max(slots[slot].outputState.vibrationLarge, slots[slot].outputState.audioVibrationLarge);
+-        const auto small = std::max(slots[slot].outputState.vibrationSmall, slots[slot].outputState.audioVibrationSmall);
++        // Changed by PlayroomNative (2026-11-30): the DualSense's audio haptics, which the title plays almost all the
++        // time, become a fine buzz on a DualSense but a hard rumble on other pads' motors. Off a DualSense they are
++        // scaled by ANYPS5_HAPTICS_RUMBLE percent (default 30); the title's own rumble commands keep full strength.
++        static const unsigned hapticsPercent = [] {
++            const char* value = std::getenv("ANYPS5_HAPTICS_RUMBLE");
++            const int parsed = value != nullptr ? std::atoi(value) : -1;
++            return parsed >= 0 ? static_cast<unsigned>(std::min(parsed, 100)) : 30u;
++        }();
++        const auto hapticScale = [&](std::uint8_t value) {
++            return isPs5 ? value : static_cast<std::uint8_t>(value * hapticsPercent / 100u);
++        };
++        const auto large = std::max(slots[slot].outputState.vibrationLarge, hapticScale(slots[slot].outputState.audioVibrationLarge));
++        const auto small = std::max(slots[slot].outputState.vibrationSmall, hapticScale(slots[slot].outputState.audioVibrationSmall));
+         const unsigned rumblePercent = Pad::RumblePercent();
+         const auto motors = Pad::MakeRumbleCommand(large, small, rumblePercent, 2000);
+-        const auto triggers = Pad::MakeRumbleCommand(slots[slot].outputState.trigger[0].fallback, slots[slot].outputState.trigger[1].fallback, rumblePercent, 2000);
++        // Changed by PlayroomNative (2026-11-30): on pads with rumbling triggers (Xbox), only a vibration effect
++        // (0x26) rumbles them. A resistance or weapon effect is a stiff trigger on a DualSense, not a vibration, and
++        // titles keep one set for long stretches, so the triggers buzzed hard all the time.
++        const auto triggerVibration = [&](int trigger) {
++            const auto& request = slots[slot].outputState.trigger[trigger];
++            return request.effect[0] == 0x26 ? request.fallback : std::uint8_t{0};
++        };
++        const auto triggers = Pad::MakeRumbleCommand(triggerVibration(0), triggerVibration(1), rumblePercent, 2000);
+         const bool rumbling = motors.Active();
+         const bool triggerRumble = triggers.Active();
+         const bool triggerTouched = slots[slot].outputState.triggerTouched[0] || slots[slot].outputState.triggerTouched[1];
+@@ -505,28 +523,45 @@ PadInputState PadInput::sampleController(int slot) const {
+             for (int i = 0; i < 3; ++i) { result.accel[i] = accel[i]; result.gyro[i] = gyro[i]; }
+         }
+     }
+-    // Changed by PlayroomNative (2026-11-30): ANYPS5_STICK_GYRO=1 gives controllers without motion sensors a gyro.
+-    // Holding Back (View, Select, Minus) and moving the right stick turns the pad instead of the camera, at
+-    // ANYPS5_STICK_GYRO_SPEED rad/s at full tilt (default 3), on the same axes as ANYPS5_MOUSE_GYRO. Back held with
+-    // the stick at rest still does what it did before (the touchpad button by default).
++    // Changed by PlayroomNative (2026-11-30): ANYPS5_STICK_GYRO=1 gives controllers without motion sensors a tilt.
++    // Holding Back (View, Select, Minus) and moving the right stick leans the pad instead of turning the camera:
++    // the stick's position is the angle (up to ANYPS5_TILT_MAX_DEGREES, default 45), held for as long as the stick
++    // is; gravity leans with it and the gyro reports how fast it moves, so titles that read the controller's angle
++    // (riding a zip line by leaning) see it. Back held with the stick at rest still does what it did before.
+     static const bool stickGyro = std::getenv("ANYPS5_STICK_GYRO") != nullptr && std::string_view(std::getenv("ANYPS5_STICK_GYRO")) == "1";
+-    if (stickGyro && !result.hasMotion && SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_BACK) != 0 &&
+-        (right[0] != 128 || right[1] != 128)) {
+-        static const double speed = [] {
+-            const char* value = std::getenv("ANYPS5_STICK_GYRO_SPEED");
+-            const double parsed = value != nullptr ? std::atof(value) : 0.0;
+-            return parsed > 0.0 ? std::clamp(parsed, 0.1, 20.0) : 3.0;
+-        }();
++    if (stickGyro && !result.hasMotion) {
++        struct Tilt { double roll = 0.0, pitch = 0.0; std::chrono::steady_clock::time_point at{}; };
++        static std::array<Tilt, PAD_MAX_CONTROLLERS> tilts{};
++        auto& tilt = tilts[static_cast<std::size_t>(slot)];
++        const auto now = std::chrono::steady_clock::now();
++        const double seconds = tilt.at == std::chrono::steady_clock::time_point{} ? 0.0
++                                                                                   : std::min(0.1, std::chrono::duration<double>(now - tilt.at).count());
++        tilt.at = now;
++        const bool leaning = SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_BACK) != 0 && (right[0] != 128 || right[1] != 128);
+         const auto deflection = [](std::uint8_t value) { return value < 128 ? (value - 128) / 128.0 : (value - 128) / 127.0; };
+-        result.hasMotion = true;
+-        result.accel = {0.0f, 9.80665f, 0.0f};
+-        result.gyro = {0.0f, static_cast<float>(deflection(right[1]) * speed), static_cast<float>(deflection(right[0]) * speed)};
+-        result.sticks[2] = 128;
+-        result.sticks[3] = 128;
+-        const auto backDefault = hasPlayStationLayout ? Pad::PadButton::None : DefaultControllerButtons[SDL_CONTROLLER_BUTTON_BACK];
+-        const auto backButton = appliedMapping->controllerButtons[SDL_CONTROLLER_BUTTON_BACK].value_or(backDefault);
+-        if (backButton != Pad::PadButton::None) result.buttons &= ~static_cast<std::uint32_t>(backButton);
+-        if (backButton == Pad::PadButton::TouchPad) touchpadButtonPressed = false;
++        const double limit = Pad::TiltLimitRadians();
++        const double targetRoll = leaning ? -deflection(right[0]) * limit : 0.0;    // stick right: right side down
++        const double targetPitch = leaning ? deflection(right[1]) * limit : 0.0;    // stick up: top away from you
++        const double follow = seconds > 0.0 ? std::min(1.0, seconds * 12.0) : 1.0;  // eases in over about 80 ms
++        const double roll = tilt.roll + (targetRoll - tilt.roll) * follow;
++        const double pitch = tilt.pitch + (targetPitch - tilt.pitch) * follow;
++        const double rollRate = seconds > 0.0 ? (roll - tilt.roll) / seconds : 0.0;
++        const double pitchRate = seconds > 0.0 ? (pitch - tilt.pitch) / seconds : 0.0;
++        tilt.roll = std::abs(roll) < 1e-4 ? 0.0 : roll;
++        tilt.pitch = std::abs(pitch) < 1e-4 ? 0.0 : pitch;
++        if (leaning || tilt.roll != 0.0 || tilt.pitch != 0.0) {
++            result.hasMotion = true;
++            result.accel = Pad::TiltGravity(tilt.roll, tilt.pitch);
++            result.gyro = {static_cast<float>(pitchRate), 0.0f, static_cast<float>(rollRate)};
++        }
++        if (leaning) {
++            result.sticks[2] = 128;
++            result.sticks[3] = 128;
++            const auto backDefault = hasPlayStationLayout ? Pad::PadButton::None : DefaultControllerButtons[SDL_CONTROLLER_BUTTON_BACK];
++            const auto backButton = appliedMapping->controllerButtons[SDL_CONTROLLER_BUTTON_BACK].value_or(backDefault);
++            if (backButton != Pad::PadButton::None) result.buttons &= ~static_cast<std::uint32_t>(backButton);
++            if (backButton == Pad::PadButton::TouchPad) touchpadButtonPressed = false;
++        }
+     }
+     if (SDL_GameControllerGetNumTouchpads(controller) > 0) {
+         for (int finger = 0; finger < 2; ++finger) {

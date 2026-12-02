@@ -1,0 +1,114 @@
+# Scene render dimensions for DLSS quality. Appended to PPSA01325.toml when relinking.
+# Covers the game's UHD and HD branches. Presentation resolution remains a launcher setting.
+
+[[patch]]
+name = "dlss_render_height_1d59e8e"
+target = "eboot.elf"
+va = 0x1d59e8e
+expected = "70080000"
+value = "a0050000"
+
+[[patch]]
+name = "dlss_render_height_1c2bec6"
+target = "eboot.elf"
+va = 0x1c2bec6
+expected = "70080000"
+value = "a0050000"
+
+[[patch]]
+name = "dlss_render_height_1c2bff6"
+target = "eboot.elf"
+va = 0x1c2bff6
+expected = "70080000"
+value = "a0050000"
+
+[[patch]]
+name = "dlss_render_height_1c2e5f9"
+target = "eboot.elf"
+va = 0x1c2e5f9
+expected = "70080000"
+value = "a0050000"
+
+[[patch]]
+name = "dlss_render_width_1d59e94"
+target = "eboot.elf"
+va = 0x1d59e94
+expected = "000f0000"
+value = "000a0000"
+
+[[patch]]
+name = "dlss_render_width_1c2becc"
+target = "eboot.elf"
+va = 0x1c2becc
+expected = "000f0000"
+value = "000a0000"
+
+[[patch]]
+name = "dlss_render_width_1c2bfe7"
+target = "eboot.elf"
+va = 0x1c2bfe7
+expected = "000f0000"
+value = "000a0000"
+
+[[patch]]
+name = "dlss_render_width_1c2e5fe"
+target = "eboot.elf"
+va = 0x1c2e5fe
+expected = "000f0000"
+value = "000a0000"
+
+[[patch]]
+name = "dlss_render_height_1d59ea0"
+target = "eboot.elf"
+va = 0x1d59ea0
+expected = "38040000"
+value = "d0020000"
+
+[[patch]]
+name = "dlss_render_height_1c2beb3"
+target = "eboot.elf"
+va = 0x1c2beb3
+expected = "38040000"
+value = "d0020000"
+
+[[patch]]
+name = "dlss_render_height_1c2bf8a"
+target = "eboot.elf"
+va = 0x1c2bf8a
+expected = "38040000"
+value = "d0020000"
+
+[[patch]]
+name = "dlss_render_height_1c2e606"
+target = "eboot.elf"
+va = 0x1c2e606
+expected = "38040000"
+value = "d0020000"
+
+[[patch]]
+name = "dlss_render_width_1d59ea6"
+target = "eboot.elf"
+va = 0x1d59ea6
+expected = "80070000"
+value = "00050000"
+
+[[patch]]
+name = "dlss_render_width_1c2beb9"
+target = "eboot.elf"
+va = 0x1c2beb9
+expected = "80070000"
+value = "00050000"
+
+[[patch]]
+name = "dlss_render_width_1c2bf81"
+target = "eboot.elf"
+va = 0x1c2bf81
+expected = "80070000"
+value = "00050000"
+
+[[patch]]
+name = "dlss_render_width_1c2e60b"
+target = "eboot.elf"
+va = 0x1c2e60b
+expected = "80070000"
+value = "00050000"

@@ -1,0 +1,59 @@
+# --- Game data and proprietary binaries: never commit ---
+*.pkg
+*.self
+*.sprx
+*.prx
+*.elf
+*.zar
+eboot.bin
+sce_sys/
+sce_module/
+app0/
+**/Dumps/
+**/Extracted/
+AstroRecomp/
+
+# --- Runtime output: converted executable, saves, caches, reports ---
+Output/
+_sd_mem/
+_SaveData/
+_PipelineCache/
+shader_cache/
+anyps5-report.json
+*.jsonl
+
+# --- Build trees, third-party clones, toolchains, logs ---
+Build/
+runtime/
+Cache/
+Logs/
+References/
+Dependencies/
+Tools/toolchains/
+Tools/fonts/
+Tests/out/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.a
+*.lib
+__pycache__/
+*.pyc
+
+# --- Machine-specific configuration and secrets ---
+astro.paths.local.json
+.env
+*.env
+*.key
+*.pem
+*.pfx
+credentials*.json
+
+# --- Local agent instructions (kept on this machine only) ---
+CLAUDE.md
+.claude/
+
+# Launcher settings (written by PlayroomNative.exe)
+PlayroomNative.settings.json
