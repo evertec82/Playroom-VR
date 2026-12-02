@@ -491,7 +491,12 @@ namespace PlayroomNative
             foreach (var stale in new[] { "XRFG_DISABLE_OFXR_BRIDGE", "OFXR_DISABLE_VULKAN_QUEUE_LAYER", "XR_API_LAYER_PATH", "VK_ADD_LAYER_PATH", "VK_INSTANCE_LAYERS", "XR_ENABLE_API_LAYERS", "OFXR_BRIDGE_PROFILE_DIR", "KYTY_VR_EYE_WIDTH", "KYTY_VRAM_STATS" })
                 info.EnvironmentVariables.Remove(stale);
             foreach (var pair in env) info.EnvironmentVariables[pair.Key] = pair.Value;
-            return Process.Start(info);
+            var proc = Process.Start(info);
+            if (proc != null && settings.IsVrMode)
+            {
+                try { proc.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { }
+            }
+            return proc;
         }
 
         // "66", "66.0", "66,0" or "66%" -> 66.

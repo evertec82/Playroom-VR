@@ -70,7 +70,8 @@ namespace PlayroomNative
             new[] { "quality", "Quality" }, new[] { "balanced", "Balanced" }, new[] { "performance", "Performance" },
             new[] { "ultra-performance", "Ultra Performance" }, new[] { "dlaa", "DLAA (VR)" } };
         static readonly string[][] VrEyeWidths = {
-            new[] { "auto", "g.vrEyeWidth.auto" }, new[] { "2048", "2048 px (Low)" }, new[] { "2560", "2560 px (Medium)" },
+            new[] { "auto", "g.vrEyeWidth.auto" }, new[] { "1600", "1600 px (Ultra Low)" }, new[] { "1792", "1792 px (Very Low)" },
+            new[] { "2048", "2048 px (Low)" }, new[] { "2560", "2560 px (Medium)" },
             new[] { "3200", "3200 px (Balanced)" }, new[] { "3520", "3520 px (High)" }, new[] { "4512", "4512 px (Ultra)" },
             new[] { "5184", "5184 px (Godlike)" }, new[] { "6000", "6000 px (Extreme)" } };
         static readonly string[][] VrFgMultipliers = { new[] { "2", "2x" }, new[] { "3", "3x" }, new[] { "4", "4x" } };
